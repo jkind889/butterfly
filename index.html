@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#8fb9dc" />
+    <meta name="description" content="Imago — a flooded rotunda you can kick. An interactive reconstruction of a music-video set: lilac ruins, hard light, and water that fights back." />
+    <title>Imago — the flooded rotunda</title>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./fonts/fonts.css" />
+  </head>
+  <body>
+    <canvas id="stage" aria-label="A lilac rotunda standing in shallow water. Drag across the water to splash it."></canvas>
+
+    <div id="chrome">
+      <header class="mark">
+        <h1>Imago</h1>
+        <p>the flooded rotunda</p>
+      </header>
+
+      <p id="hint" class="hint" aria-live="polite"><span class="hint-desktop">Sweep the water. Click to kick it.</span><span class="hint-touch">Swipe the water. Tap to stomp.</span></p>
+
+      <nav class="dock" aria-label="Scene controls">
+        <div class="presets" role="radiogroup" aria-label="Light">
+          <button type="button" role="radio" data-preset="lilac" aria-checked="true"><i></i><span>Daylight</span></button>
+          <button type="button" role="radio" data-preset="coral" aria-checked="false"><i></i><span>Afterglow</span></button>
+        </div>
+        <button type="button" id="pause" class="ghost" aria-pressed="false" aria-label="Pause motion" title="Pause (space)"><span></span></button>
+      </nav>
+    </div>
+
+    <div id="veil" aria-hidden="true"><span>Imago</span></div>
+    <div id="fallback" role="alert" hidden>
+      <h2>This scene needs WebGL 2.</h2>
+      <p>Your browser or graphics driver can’t render floating-point targets. Try a current desktop or mobile browser.</p>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

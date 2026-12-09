@@ -1,0 +1,6 @@
+node_modules
+dist
+.reference
+.shots
+.DS_Store
+*.log
