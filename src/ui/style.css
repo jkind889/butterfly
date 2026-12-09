@@ -41,7 +41,7 @@ body { font-family: var(--sans); color: var(--ink); -webkit-font-smoothing: anti
 .ghost span { width: 10px; height: 11px; border-left: 3px solid var(--ink); border-right: 3px solid var(--ink); }
 .ghost[aria-pressed='true'] span { width: 0; height: 0; border: 6px solid transparent; border-left: 10px solid var(--ink); border-right: 0; margin-left: 3px; }
 
-#veil { position: fixed; inset: 0; display: grid; place-items: center; background: #b7b0e4; transition: opacity 1.4s ease 0.15s, visibility 0s linear 1.6s; z-index: 5; }
+#veil { position: fixed; inset: 0; pointer-events: none; display: grid; place-items: center; background: #b7b0e4; transition: opacity 1.4s ease 0.15s, visibility 0s linear 1.6s; z-index: 5; }
 #veil span { font: italic 500 34px var(--serif); color: #fff; letter-spacing: 0.02em; animation: breathe 1.8s ease-in-out infinite alternate; }
 #veil.gone { opacity: 0; visibility: hidden; }
 @keyframes breathe { from { opacity: 0.35; } to { opacity: 1; } }

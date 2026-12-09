@@ -123,8 +123,8 @@ export class Rig {
     const dist = this.heroPos.distanceTo(this.heroTarget);
     const halfW = CAMERA.hero.fitWidth / 2;
     let vfov = (2 * Math.atan(halfW / dist / aspect)) / DEG;
-    vfov = THREE.MathUtils.clamp(vfov, 20, 52);
-    cam.fov = THREE.MathUtils.lerp(vfov, Math.min(52, vfov * 1.25), t);
+    vfov = THREE.MathUtils.clamp(vfov, 12, 58);
+    cam.fov = THREE.MathUtils.lerp(vfov, Math.min(58, vfov * 1.25), t);
     cam.updateProjectionMatrix();
 
     const sway = 1 - t * 0.5;
