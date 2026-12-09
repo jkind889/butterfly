@@ -293,7 +293,7 @@ export default function createCloth(): Module {
       const vx = vel[o], vz = vel[o + 2];
       const sp = Math.hypot(vx, vz);
       if (sp < 0.06) continue;
-      water.addImpulse({ x: pos[o], z: pos[o + 2], radius: 0.2, dvx: vx * 0.4, dvz: vz * 0.4, foam: Math.min(0.05, sp * 0.02) });
+      water.addImpulse({ x: pos[o], z: pos[o + 2], radius: 0.2, dvx: vx * 0.15, dvz: vz * 0.15, foam: Math.min(0.05, sp * 0.02) });
     }
   }
 

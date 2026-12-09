@@ -20,14 +20,14 @@ export const SPLASH = {
   // ---------------------------------------------------------------- kick (thrown arc)
   kick: {
     /** launch speed = body speed × this */
-    speedGain: 1.0,
+    speedGain: 1.22,
     /** the stroke: water leaves over this long, in this many sub-emissions, while the foot travels strokeTravel m.
      *  Early water goes low and fast, late water steep and slow, so one snapshot shows the whole arc. */
     duration: 0.13,
     steps: 7,
     strokeTravel: 0.7,
     /** particles in a full-power kick, as fractions of the pool */
-    sheetFrac: 0.2,
+    sheetFrac: 0.27,
     dropFrac: 0.07,
     sideFrac: 0.06,
     roosterFrac: 0.018,
@@ -40,9 +40,9 @@ export const SPLASH = {
     /** rim fingers across the fan */
     fingers: 9,
     /** sheet particle render radius, m */
-    sheetRadius: 0.016,
+    sheetRadius: 0.02,
     /** membrane growth: velocity-space area of the sheet (bigger = patches grow faster as the sheet stretches) */
-    membArea: 0.32,
+    membArea: 0.42,
     /** water dug up when the kick lands (stroke length along travel) */
     strokeLen: 1.5,
     strokeRadius: 0.32,
@@ -136,7 +136,7 @@ export const SPLASH = {
   // ---------------------------------------------------------------- rendering
   render: {
     /** smallest on-screen radius of a fluid particle, px (keeps distant sheets legible) */
-    minPx: { high: 1.7, mid: 1.6, low: 1.5 },
+    minPx: { high: 2.1, mid: 1.9, low: 1.6 },
     /** fluid depth/blur resolution relative to the drawing buffer */
     scale: { high: 1, mid: 0.75, low: 0.5 },
     /** smoothing kernel radius in particle radii */
@@ -145,7 +145,7 @@ export const SPLASH = {
     /** light absorption through the water body per metre (scaled by 1 − waterTint): thin water is clear */
     absorb: 10,
     /** film thickness of one sheet patch, m (overlaps add up) */
-    sheetThickness: 0.0025,
+    sheetThickness: 0.004,
     /** how white thick, aerated cores become 0..1 (thin water never whitens) */
     aeration: 0.55,
     refraction: 0.06,
@@ -154,7 +154,7 @@ export const SPLASH = {
     /** drops smaller than this many pixels (radius) leave the fluid surface and become beads/glints */
     beadPx: 1.1,
     /** bead pass: brightness of sun glints on single drops, how many twinkle at once, lens-body opacity */
-    beadGlint: 4,
+    beadGlint: 2.6,
     beadTwinkle: 0.97,
     /** 1 in (beadSparse + 1) drops flares at any instant, (beadSparse + 1)× brighter */
     beadSparse: 36,
@@ -162,7 +162,7 @@ export const SPLASH = {
     /** minimum lens-body opacity of a distant bead (so flying beads stay legible as glassy specks) */
     beadFloor: 0.1,
     /** glint from the sky reflected in a drop (keeps beads sparkling in shade), relative to the sun term */
-    beadSkyGlint: 0.35,
+    beadSkyGlint: 0.2,
     /** mist sprite size in droplet radii and brightness */
     mistSize: 14,
     mistGain: 0.12,

@@ -52,10 +52,10 @@ export const PRESETS: Record<PresetName, Preset> = {
   lilac: {
     sun: { elev: 18, az: -136, color: c(2.4, 2.22, 1.9) },
     sky: { zenith: c(0.05, 0.42, 0.95), horizon: c(0.4, 0.84, 1.05), haze: c(0.62, 0.92, 1.08), sunGlow: c(1.0, 0.95, 0.8), discIntensity: 90 },
-    ambientSky: c(0.3, 0.33, 0.66),
-    ambientGround: c(0.42, 0.4, 0.58),
+    ambientSky: c(0.36, 0.38, 0.68),
+    ambientGround: c(0.52, 0.49, 0.62),
     fill: { color: c(0.14, 0.06, 0.22), az: 70, elev: 20 },
-    bounce: c(0.46, 0.43, 0.43),
+    bounce: c(0.62, 0.58, 0.6),
     envIntensity: 0.3,
     fog: { color: c(0.55, 0.82, 0.98), density: 0.0006, height: 14 },
     vol: { inside: 0.001, outside: 0.00012, g: 0.6, gain: 1.0, ambient: 0.008 },
