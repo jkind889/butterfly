@@ -10,7 +10,7 @@ import {
 
 const G = 9.81;
 const MAX_STROKES = 8;
-const MAX_IMPULSES = 64;
+const MAX_IMPULSES = 128;
 const READ_RES = 128;
 
 type RT = THREE.WebGLRenderTarget;
@@ -100,7 +100,9 @@ export class WaterSim {
     const cMax = Math.sqrt(this.g * (WATER_LEVEL + 0.85 + SIM.depthBoost));
     this.dtFixed = Math.min(1 / 90, (SIM.cfl * this.dx) / cMax);
     const dx2 = this.dx * this.dx;
-    this.ripDt = Math.min(1 / 60, Math.sqrt(3.5 / ((8 * RIPPLE.c * RIPPLE.c) / dx2 + (64 * RIPPLE.beta) / (dx2 * dx2))), (0.2 * dx2) / Math.max(RIPPLE.visc, 1e-6));
+    // symplectic Euler is stable for ω·Δt < 2, but near that limit the grid-scale modes get aliased frequencies and
+    // near-zero damping (standing chequerboard lines); stay well inside it
+    this.ripDt = Math.min(1 / 60, Math.sqrt(2.0 / ((8 * RIPPLE.c * RIPPLE.c) / dx2 + (64 * RIPPLE.beta) / (dx2 * dx2))), (0.2 * dx2) / Math.max(RIPPLE.visc, 1e-6));
 
     const N = this.N;
     this.state = [target(N, simType, THREE.LinearFilter), target(N, simType, THREE.LinearFilter)];
@@ -169,7 +171,7 @@ export class WaterSim {
       ...common(), ...this.strokeU,
       tRip: { value: null }, tForce: { value: this.force.texture }, uForceScale: { value: 0 }, uShare: { value: RIPPLE.forceShare },
       uC2: { value: RIPPLE.c * RIPPLE.c }, uBeta: { value: RIPPLE.beta }, uDamp: { value: RIPPLE.damp }, uVisc: { value: RIPPLE.visc },
-      uDryEps: { value: SIM.dryEps },
+      uDryEps: { value: SIM.dryEps }, uThinDamp: { value: RIPPLE.thinDamp }, uRimGain: { value: RIPPLE.rimGain }, uMaxEta: { value: RIPPLE.maxEta },
       uWind: { value: new THREE.Vector2() }, uWindForce: { value: ctx.reducedMotion ? RIPPLE.wind * 0.4 : RIPPLE.wind }, uShelter: { value: RIPPLE.shelter }, uChurn: { value: RIPPLE.churn },
     }));
     // the ripple pass needs its own stroke-T / dt; share arrays but not the vec2
@@ -259,7 +261,15 @@ export class WaterSim {
 
   addImpulse(i: Impulse) {
     if (![i.x, i.z, i.radius].every(Number.isFinite)) return;
-    if (this.impulses.length >= MAX_IMPULSES) this.impulses.shift();
+    if (this.impulses.length >= MAX_IMPULSES) {
+      // full: keep the strongest (a kick must never be evicted by a curtain hem's many small stirs)
+      const score = (q: Impulse) => q.radius * q.radius * (Math.abs(q.dh ?? 0) * 20 + Math.abs(q.dvx ?? 0) + Math.abs(q.dvz ?? 0) + Math.abs(q.radial ?? 0) + (q.foam ?? 0));
+      let k = 0, min = Infinity;
+      for (let j = 0; j < this.impulses.length; j++) { const v = score(this.impulses[j]); if (v < min) { min = v; k = j; } }
+      if (score(i) <= min) return;
+      this.impulses[k] = i;
+      return;
+    }
     this.impulses.push(i);
   }
 
@@ -345,7 +355,7 @@ export class WaterSim {
 
     // ---- ripple layer (own stable step)
     const rm = this.ripMat.uniforms;
-    this.ripAcc = Math.min(this.ripAcc + dt, this.ripDt * 4);
+    this.ripAcc = Math.min(this.ripAcc + dt, this.ripDt * 6);
     let rsteps = Math.floor(this.ripAcc / this.ripDt);
     if ((strokes.length || forced) && rsteps === 0) rsteps = 1;
     this.ripAcc = Math.max(0, this.ripAcc - rsteps * this.ripDt);

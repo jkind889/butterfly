@@ -64,3 +64,46 @@ vec2 solidNormal(vec3 p){
 }
 `;
 }
+
+/**
+ * Points along the faces of every solid that stands in the water, with outward normals: (x, z, nx, nz) per sample,
+ * about `step` metres apart. The sim's obstacle-spray slots pick from these and look at the water flowing into them.
+ */
+export function perimeterSamples(step = 0.16): Float32Array {
+  const out: number[] = [];
+  const push = (x: number, z: number, nx: number, nz: number) => out.push(x, z, nx, nz);
+  for (const o of obstacles()) {
+    if (o.kind === 'circle') {
+      const n = Math.max(8, Math.round((2 * Math.PI * o.r) / step));
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * 2 * Math.PI, c = Math.cos(a), s = Math.sin(a);
+        push(o.x + c * o.r, o.z + s * o.r, c, s);
+      }
+    } else if (o.kind === 'box') {
+      const c = Math.cos(o.rot), s = Math.sin(o.rot);
+      const edge = (ax: number, az: number, bx: number, bz: number, nx: number, nz: number) => {
+        const len = Math.hypot(bx - ax, bz - az), n = Math.max(2, Math.round(len / step));
+        for (let i = 0; i < n; i++) {
+          const t = (i + 0.5) / n, lx = ax + (bx - ax) * t, lz = az + (bz - az) * t;
+          // local → world (inverse of the sdf's rotation)
+          push(o.x + c * lx - s * lz, o.z + s * lx + c * lz, c * nx - s * nz, s * nx + c * nz);
+        }
+      };
+      edge(-o.hx, -o.hz, o.hx, -o.hz, 0, -1);
+      edge(o.hx, -o.hz, o.hx, o.hz, 1, 0);
+      edge(o.hx, o.hz, -o.hx, o.hz, 0, 1);
+      edge(-o.hx, o.hz, -o.hx, -o.hz, -1, 0);
+    } else {
+      const DEG = Math.PI / 180;
+      for (const [r, sgn] of [[o.r0, -1], [o.r1, 1]] as const) {
+        const len = (o.a1 - o.a0) * DEG * r, n = Math.max(2, Math.round(len / step));
+        for (let i = 0; i < n; i++) {
+          const a = (o.a0 + ((o.a1 - o.a0) * (i + 0.5)) / n) * DEG;
+          const dx = Math.sin(a), dz = -Math.cos(a);
+          push(dx * r, dz * r, dx * sgn, dz * sgn);
+        }
+      }
+    }
+  }
+  return new Float32Array(out);
+}

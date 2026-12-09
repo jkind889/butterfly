@@ -63,14 +63,17 @@ float fxNoise(vec2 p){
   vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
   return mix(mix(fxHash(i), fxHash(i + vec2(1, 0)), f.x), mix(fxHash(i + vec2(0, 1)), fxHash(i + vec2(1, 1)), f.x), f.y);
 }
-// Procedural caustic web (bright filaments where three warped ridge families cross), animated.
-// Translation-invariant; mean ≈ 0.32, peaks ≈ 3.
-float fxCausticPattern(vec2 p, float t){
-  vec2 w = p + 0.55 * vec2(sin(p.y * 1.7 + t * 1.1) + sin(p.y * 0.6 - t * 0.7), sin(p.x * 1.5 - t * 0.9) + sin(p.x * 0.7 + t * 0.6));
-  float r = pow(1.0 - abs(sin(w.x * 1.6 + t * 0.5)), 6.0)
-          + pow(1.0 - abs(sin(dot(w, vec2(-0.5, 0.866)) * 1.6 - t * 0.4)), 6.0)
-          + pow(1.0 - abs(sin(dot(w, vec2(-0.5, -0.866)) * 1.6 + t * 0.3)), 6.0);
-  return r * r * 1.6;
+// Soft dappled light reflected off a rippled sheet of water, as seen on a nearby surface: two drifting octaves of
+// smooth noise thresholded into soft blobs (no ridges → no "scribble" filaments). Mean ≈ 1, range ≈ 0.25..2.5.
+// \`p\` is in metres on the water plane, \`f\` the feature frequency (per metre), \`t\` time.
+float fxDapple(vec2 p, float f, float t){
+  vec2 q = p * f;
+  float a = fxNoise(q + vec2(t * 0.61, t * 0.37));
+  float b = fxNoise(mat2(0.8, -0.6, 0.6, 0.8) * q * 1.43 + vec2(-t * 0.45, t * 0.52) + 5.2);
+  float c = fxNoise(mat2(0.28, 0.96, -0.96, 0.28) * q * 2.31 + vec2(t * 0.9, t * 0.2) + 11.7);
+  float m = a * 0.45 + b * 0.35 + c * 0.2;
+  float d = smoothstep(0.44, 0.74, m);
+  return 0.25 + 2.2 * d * d;
 }
 `;
 
@@ -109,32 +112,43 @@ const FRAG_BOUNCE = /* glsl */ `
   reflectedLight.indirectDiffuse += fxAlbedo * uFxFloorBounce * (0.4 * up + 0.45 * side) * nearSet;
   #ifdef FX_WATER_BOUNCE
   {
+    // Sunlight mirrored up off the water. For this point, walk back along the reflected sun ray to the water plane,
+    // and look at the real simulation there: the caustics texture (focus from surface curvature, ~10 cm texels)
+    // carries the kicks and wakes; fine drifting dapples add the sub-texel glitter calm water still throws.
     vec3 L = uFxSunDir;
-    vec3 R = normalize(vec3(-L.x, L.y, -L.z)); // sunlight after mirror reflection off the water (travelling upward)
+    vec3 R = normalize(vec3(-L.x, L.y, -L.z)); // sun ray after reflection, travelling upward
     float h = vFxWorld.y - uFxWaterBounds.w;
     float facing = dot(fxN, -R);
+    // screen footprint of the water-plane position this pixel maps to (derivatives taken outside the branch)
+    float fxFoot = length(fwidth(vFxWorld.xz - R.xz / max(R.y, 0.03) * vFxWorld.y));
     if (h > 0.02 && R.y > 0.03 && facing > 0.0){
-      float s = h / R.y;                            // path length from the water to this point
-      vec3 W = vFxWorld - R * s;                    // where on the water the light bounced
+      float s = min(h / R.y, 40.0);                  // throw distance from the water to this point
+      vec3 W = vFxWorld - R * s;                     // where the light left the water
       vec2 wuv = fxWaterUv(W.xz);
       float dom = fxDomain(wuv);
       vec4 ws = texture2D(uFxWaterState, wuv) * dom;
-      float focus = mix(1.0, texture2D(uFxCaustics, wuv).r, dom);
-      // ripple slopes bend the reflected rays: shift the lookup proportionally to the throw distance
-      vec2 p = W.xz + ws.gb * 0.06 * s;
-      float spread = 1.0 + s * 0.07;                // caustics blur & grow with distance
-      float t = uFxTime * 0.6;
-      vec2 cp = p * (2.6 / spread) + vec2(13.1, 7.7);
-      float pat = fxCausticPattern(cp, t);
-      // fade contrast where the pattern would alias (screen-space footprint) and with throw distance
-      float aa = clamp(1.4 - length(fwidth(cp)) * 1.2, 0.0, 1.0) * (1.0 - smoothstep(3.0, 17.0, s));
-      pat = mix(0.32, pat, aa);
-      pat *= 0.45 + 1.1 * fxNoise(p * 0.35 + vec2(t * 0.11, -t * 0.07));
-      float energy = pat * pow(max(focus, 0.0), 1.6) * (1.0 - ws.a * 0.7);
+      // the surface tilt deflects the reflected ray by twice its slope; over a throw of s that displaces the light
+      vec2 du = 1.5 / vec2(textureSize(uFxWaterState, 0));
+      vec2 slope = (vec2(texture2D(uFxWaterState, wuv + vec2(du.x, 0.0)).r, texture2D(uFxWaterState, wuv + vec2(0.0, du.y)).r) * dom - ws.r)
+                 / (du / uFxWaterBounds.z);
+      vec2 shift = clamp(2.0 * slope * s, vec2(-1.5), vec2(1.5));
+      // caustic focus, blurred more the farther the light travels (the image of a ripple spreads with distance)
+      float blur = (0.04 + 0.03 * s) * uFxWaterBounds.z;
+      vec2 cuv = wuv + shift * uFxWaterBounds.z;
+      float focus = 0.5 * (texture2D(uFxCaustics, cuv + vec2(blur, 0.6 * blur)).r + texture2D(uFxCaustics, cuv - vec2(blur, 0.6 * blur)).r);
+      focus = mix(1.0, focus, dom);
+      // fine dapples: frequency falls with throw distance; fade them out where they'd alias on screen
+      float t = uFxTime;
+      float f = 5.5 / (1.0 + 0.35 * s);
+      vec2 dp = W.xz + shift;
+      float aa = 1.0 - smoothstep(0.35, 0.8, fxFoot * f);
+      float dap = mix(1.0, fxDapple(dp, f, t * 1.3), aa * (1.0 - smoothstep(4.0, 14.0, s)) * 0.85);
+      float energy = pow(clamp(focus, 0.0, 4.0), 1.5) * dap * (1.0 - 0.75 * clamp(ws.a, 0.0, 1.0));
       float lit = fxSunShadowHard(W + vec3(0.0, 0.03, 0.0));
-      float fade = exp(-s * 0.06) * smoothstep(0.02, 0.12, h);
+      // strongest within a few metres of the waterline; only a faint, broad wash reaches the canopy soffit
+      float fade = (0.12 + 0.88 * exp(-h * 0.55)) * exp(-s * 0.05) * smoothstep(0.02, 0.15, h);
       // grazing sun → stronger mirror reflection (Fresnel-ish), boosted for art direction
-      float fres = 0.55 + 0.45 * pow(1.0 - clamp(L.y, 0.0, 1.0), 3.0);
+      float fres = 0.5 + 0.5 * pow(1.0 - clamp(L.y, 0.0, 1.0), 3.0);
       reflectedLight.directDiffuse += fxAlbedo * uFxBounce * (energy * lit * fade * fres * facing);
     }
   }
@@ -148,9 +162,11 @@ const FRAG_BOUNCE = /* glsl */ `
  *     const plaster = enhanceMaterial(new THREE.MeshStandardMaterial({ … }), ctx);
  *
  * It patches the material (onBeforeCompile) so the surface reacts to the environment:
- *  - water-bounced caustic light: for each point, walk back along the sun's mirror direction to the water plane,
- *    read the water simulation there (focus factor + slopes + foam), gate by the sun shadow at that water point
- *    and by distance → rippling light on lower walls, column, pier and soffits;
+ *  - sunlight reflected off the water: for each point, walk back along the sun's mirror direction to the water
+ *    plane and read the simulation there — the caustics focus texture (blurred with throw distance), the surface
+ *    slope (which deflects the reflected light, so kicks visibly throw it around) and foam — plus fine drifting soft
+ *    dapples for calm-water shimmer; gated by the sun shadow at that water point, strongest within a few metres of
+ *    the waterline and only a faint broad wash at soffit height;
  *  - a darker, glossier wet band just above the (moving) waterline on vertical surfaces;
  *  - floor bounce: warm/cool light thrown up from the pale stage onto walls and the canopy underside.
  * Contract: returns the same material instance; safe to call once per material; works for

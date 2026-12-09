@@ -217,7 +217,9 @@ export default function createLight(): Module {
       ctx.pipeline.addEffect(createVolumetric(ctx, vol));
       ctx.pipeline.addEffect(createBloom(ctx, bloom));
       ctx.pipeline.addEffect(createOutput(ctx, grade));
-      (window as any).__light = { PRESETS, cur, sun, refit: fitShadow, apply: () => { applyPreset(cur, 0); fitShadow(); envDirty = true; } };
+      if (import.meta.env.DEV) {
+        (window as any).__light = { PRESETS, cur, sun, refit: fitShadow, apply: () => { applyPreset(cur, 0); fitShadow(); envDirty = true; } };
+      }
     },
     update(dt: number) {
       if (blendT < 1) {

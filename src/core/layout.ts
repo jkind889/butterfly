@@ -63,21 +63,22 @@ export const ROTUNDA = {
  * The annular roof slab. The hole (`innerR`) is the oculus: open sky over the light well around the drum of
  * gallery 2. The soffit is a shallow cone: `soffitIn` at the hole rising to `y0` at the rim, so the underside reads
  * as one smooth sweep from the fascia to the oculus. Use `canopyUnderside(r)` for the soffit height at radius r.
- * `y1` = top of the fascia on the visible (front/side) arc; behind the rotunda the rim drops to `y1Back` so the
- * upper windows see sky. `crown` = the smaller raised ring on the roof over the entrance: a slotted parapet (posts +
- * coping) on the arc polar 180° ± `halfArc`, between radii innerR..outerR, rising to `y1` (its base `y0` is buried
- * in the slab). It shows above the front fascia from the hero camera, like the reference's top band.
+ * `y1` = top of the (thick, plain) fascia on the visible (front/side) arc; behind the rotunda the rim drops to
+ * `y1Back` so the upper windows see sky. `crown` = the stepped top over the visible arc (polar 180° ± `halfArc`,
+ * fading out behind): the fascia's top steps back by `lip` to a shadowed neck rising to `y0`, then a second plain
+ * disc of radius `outerR` from `y0` to `y1`, then a last, smaller tier of radius `topR` up to `top`. From the low
+ * hero camera these read as concentric bands above the fascia with a dark recess between them.
  */
 export const CANOPY = {
   innerR: 6.2,
   outerR: 10.0,
   soffitIn: 6.1,
   y0: 6.75,
-  y1: 7.38,
+  y1: 7.28,
   y1Back: 6.95,
   /** top of the slab at the hole */
   slabTop: 6.5,
-  crown: { innerR: 9.05, outerR: 9.38, y0: 6.95, y1: 7.95, halfArc: 31 },
+  crown: { lip: 0.55, y0: 7.52, outerR: 9.84, y1: 7.84, topR: 9.3, top: 8.02, halfArc: 112 },
 };
 
 /** soffit (underside) height of the canopy at radius r from the rotunda centre */
@@ -109,36 +110,36 @@ export const PIER = (() => {
 })();
 
 /**
- * Rock bodies: footprint circle (x, z, r) + peak height h. Each entry is one faceted boulder / basalt column cluster
- * (several entries overlap to make a mass). The name prefix picks the style: `cliff` (tall body broken by vertical
- * joints and bedding planes; capped under the canopy soffit), `shelf` (flat-topped slab), `mass` (big faceted
- * boulder with cracks), `boulder` (small, on the stage). Geometry continues down to y ≈ −1.3 (below the pool floor).
+ * Rock bodies: footprint circle (x, z, r) + peak height h. Entries sharing a name prefix form one mass of columnar-
+ * jointed basalt (Voronoi columns over the union of their circles, height = max of the entries' profiles). The prefix
+ * picks the style: `cliff` (tall, narrow columns, capped under the canopy soffit), `shelf` (broad, paler, slumped
+ * slabs), `mass-left` / `mass-back` (dark heaps), `boulder` (small faceted stones on the stage). Geometry continues down to y ≈ −1.3 (below the pool floor).
  * Used for collision (obstacles(): circle at 0.82 r, dome profile) and by the set to generate the geometry.
  */
 export const ROCKS = [
-  // right cliff: fractured blocks behind and right of the column, tucked under / rising past the canopy edge
-  { name: 'cliff-a', x: 8.5, z: 1.4, r: 1.15, h: 7.0 },
-  { name: 'cliff-b', x: 9.3, z: 3.7, r: 1.2, h: 5.6 },
-  { name: 'cliff-c', x: 9.9, z: -0.4, r: 1.3, h: 7.8 },
-  { name: 'cliff-d', x: 10.9, z: 2.0, r: 1.35, h: 8.6 },
-  { name: 'cliff-e', x: 11.4, z: 4.6, r: 1.3, h: 7.0 },
-  { name: 'cliff-f', x: 11.6, z: -2.0, r: 1.4, h: 7.2 },
-  { name: 'cliff-g', x: 12.6, z: 0.6, r: 1.4, h: 8.0 },
+  // right cliff: one craggy wall of columnar basalt beside the column, rising to the canopy rim, lower outward
+  { name: 'cliff-a', x: 8.5, z: 1.4, r: 1.15, h: 7.2 },
+  { name: 'cliff-b', x: 9.3, z: 3.7, r: 1.2, h: 6.0 },
+  { name: 'cliff-c', x: 9.9, z: -0.4, r: 1.3, h: 7.4 },
+  { name: 'cliff-d', x: 10.9, z: 2.0, r: 1.35, h: 7.2 },
+  { name: 'cliff-e', x: 11.4, z: 4.6, r: 1.3, h: 6.0 },
+  { name: 'cliff-f', x: 11.6, z: -2.0, r: 1.4, h: 6.4 },
+  { name: 'cliff-g', x: 12.6, z: 0.6, r: 1.4, h: 6.6 },
   { name: 'cliff-h', x: 10.3, z: 6.4, r: 1.2, h: 4.2 },
-  { name: 'cliff-i', x: 13.2, z: 3.4, r: 1.4, h: 6.4 },
-  { name: 'cliff-j', x: 12.4, z: 6.6, r: 1.3, h: 4.8 },
-  { name: 'cliff-k', x: 13.9, z: -1.6, r: 1.5, h: 6.0 },
-  // right front shelf: big flat-topped slabs in the water
-  { name: 'shelf-a', x: 7.1, z: 11.3, r: 2.3, h: 2.1 },
-  { name: 'shelf-b', x: 9.4, z: 10.0, r: 2.5, h: 2.6 },
-  { name: 'shelf-c', x: 11.7, z: 8.4, r: 2.3, h: 2.5 },
-  { name: 'shelf-d', x: 8.8, z: 13.1, r: 1.8, h: 1.0 },
-  // left front mass: one dark heap rising toward the left edge of the frame
-  { name: 'mass-left-a', x: -12.0, z: 10.6, r: 3.3, h: 4.7 },
-  { name: 'mass-left-b', x: -9.5, z: 8.7, r: 2.2, h: 2.7 },
-  { name: 'mass-left-c', x: -13.8, z: 7.0, r: 3.0, h: 5.0 },
-  { name: 'mass-left-d', x: -10.6, z: 12.9, r: 2.3, h: 1.9 },
-  { name: 'mass-left-e', x: -8.1, z: 10.8, r: 1.3, h: 0.9 },
+  { name: 'cliff-i', x: 13.2, z: 3.4, r: 1.4, h: 5.6 },
+  { name: 'cliff-j', x: 12.4, z: 6.6, r: 1.3, h: 4.4 },
+  { name: 'cliff-k', x: 13.9, z: -1.6, r: 1.5, h: 5.2 },
+  // right front shelf: big, paler, slumped slabs in the water in front of the cliff
+  { name: 'shelf-a', x: 7.1, z: 11.3, r: 2.3, h: 2.5 },
+  { name: 'shelf-b', x: 9.4, z: 10.0, r: 2.5, h: 2.9 },
+  { name: 'shelf-c', x: 11.7, z: 8.4, r: 2.3, h: 2.8 },
+  { name: 'shelf-d', x: 8.8, z: 13.1, r: 1.8, h: 1.2 },
+  // left front mass: one dark heap rising toward the left edge of the frame, stepping down toward the pier
+  { name: 'mass-left-a', x: -10.6, z: 10.4, r: 2.6, h: 5.6 },
+  { name: 'mass-left-b', x: -8.9, z: 9.0, r: 2.0, h: 3.4 },
+  { name: 'mass-left-c', x: -12.4, z: 7.4, r: 2.6, h: 6.0 },
+  { name: 'mass-left-d', x: -10.0, z: 13.2, r: 2.2, h: 2.2 },
+  { name: 'mass-left-e', x: -7.6, z: 11.2, r: 1.3, h: 1.4 },
   // behind the rotunda on the left (seen through the arcade and the open side)
   { name: 'mass-back-a', x: -11.6, z: -1.6, r: 2.4, h: 5.2 },
   { name: 'mass-back-b', x: -12.4, z: -5.2, r: 2.6, h: 4.2 },
@@ -196,7 +197,7 @@ export const CURTAINS: readonly CurtainSpec[] = [
 
 /** Hero composition: reproduces the wide reference frame. `fitWidth` metres must fit across the frame at the target. */
 export const CAMERA = {
-  hero: { pos: [-0.8, 2.0, 33.0], target: [-1.1, 3.75, 0.0], fitWidth: 28.2 },
+  hero: { pos: [-0.6, 1.9, 34.5], target: [-1.1, 3.95, 0.0], fitWidth: 28.3, fitHeight: 13.6, minWidth: 24 },
   /** closest dolly position (scroll moves hero → near). You can never pull back further than hero. */
   near: { pos: [0.6, 1.15, 12.5], target: [0.0, 2.6, 0.0] },
 } as const;

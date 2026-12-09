@@ -56,6 +56,8 @@ try {
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
   await page.goto(url);
   await page.waitForFunction(() => window.__imago?.ready, null, { timeout: 60000 });
+  // never capture the loading veil; --clean also removes the HTML chrome outright
+  await page.addStyleTag({ content: `#veil{display:none!important}${opt('clean', false) ? '#chrome{display:none!important}' : ''}` });
   await page.waitForTimeout(Number(opt('wait', 1200)));
 
   const cam = opt('cam', null);

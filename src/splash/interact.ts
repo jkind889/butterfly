@@ -4,7 +4,7 @@ import type { Ctx, KickEvent, SplashAPI } from '../core/types';
 import { SPLASH } from './config';
 import { EM, type ParticleSim } from './sim';
 
-interface Sample { x: number; z: number; t: number }
+interface Sample { x: number; z: number; t: number; sx: number; sy: number }
 interface PointerState {
   id: number;
   type: string;
@@ -43,6 +43,9 @@ export class Interaction {
   private pointers = new Map<number, PointerState>();
   private p = new THREE.Vector3();
   interacted = false;
+  /** debug: kicks / stomps fired so far */
+  kicks = 0;
+  stomps = 0;
 
   constructor(private ctx: Ctx, private sim: ParticleSim, private api: SplashAPI) {
     const el = ctx.canvas;
@@ -80,7 +83,7 @@ export class Interaction {
     s.travel = 0;
     s.hist = [];
     if (this.pick(e)) {
-      s.last = { x: this.p.x, z: this.p.z, t: now() };
+      s.last = { x: this.p.x, z: this.p.z, t: now(), sx: e.clientX, sy: e.clientY };
       s.hist.push(s.last);
     } else s.last = null;
   }
@@ -93,9 +96,9 @@ export class Interaction {
     if (s.down) s.travel = Math.max(s.travel, Math.hypot(e.clientX - s.downX, e.clientY - s.downY));
     if (!this.pick(e)) { s.last = null; return; }
     const t = now();
-    const cur: Sample = { x: this.p.x, z: this.p.z, t };
+    const cur: Sample = { x: this.p.x, z: this.p.z, t, sx: e.clientX, sy: e.clientY };
     s.hist.push(cur);
-    while (s.hist.length > 2 && t - s.hist[0].t > 0.09) s.hist.shift();
+    while (s.hist.length > 2 && t - s.hist[0].t > 0.1) s.hist.shift();
     if (!s.last) { s.last = cur; return; }
     const dx = cur.x - s.last.x, dz = cur.z - s.last.z;
     const len = Math.hypot(dx, dz);
@@ -104,9 +107,10 @@ export class Interaction {
 
     // world velocity over the recent window (robust to uneven event timing)
     const h0 = s.hist[0];
-    const span = Math.max(1 / 120, t - h0.t);
+    // at least ~3 frames of history: bunched events (or a burst after a stall) must not read as a flick
+    const span = Math.max(0.045, t - h0.t);
     const vx = (cur.x - h0.x) / span, vz = (cur.z - h0.z) / span;
-    const raw = Math.hypot(vx, vz);
+    const raw = this.gestureSpeed(Math.hypot(vx, vz), cur, h0, span);
     const eff = effSpeed(raw);
     const sc = raw > 1e-3 ? eff / raw : 0;
     const evx = vx * sc, evz = vz * sc;
@@ -143,6 +147,12 @@ export class Interaction {
     }
   }
 
+  /** world speed, capped by on-screen speed: near the horizon a pixel spans metres, and a gesture is a gesture */
+  private gestureSpeed(world: number, b: Sample, a: Sample, span: number) {
+    const screen = Math.hypot(b.sx - a.sx, b.sy - a.sy) / span / Math.max(1, this.ctx.canvas.clientHeight || innerHeight);
+    return Math.min(world, screen * G.screenScale);
+  }
+
   private windup(s: PointerState, t: number) {
     return Math.min(1, Math.max(0, (t - s.downT - 0.15) / G.windup));
   }
@@ -161,7 +171,7 @@ export class Interaction {
       const span = Math.max(1 / 120, b.t - a.t);
       if (t - b.t < 0.08) {
         const vx = (b.x - a.x) / span, vz = (b.z - a.z) / span;
-        const eff = effSpeed(Math.hypot(vx, vz));
+        const eff = effSpeed(this.gestureSpeed(Math.hypot(vx, vz), b, a, span));
         if (eff > G.kickSpeed * 0.7) {
           s.lastKick = t;
           this.kick({ x: b.x, z: b.z, dx: vx / (Math.hypot(vx, vz) || 1), dz: vz / (Math.hypot(vx, vz) || 1), speed: eff * (1 + G.windupGain * wind), power: Math.min(1, 0.8 + 0.2 * wind) });
@@ -174,6 +184,7 @@ export class Interaction {
 
   /** a full kick: the foot digs a trench along its travel and throws a sheet ahead of it */
   kick(k: KickEvent) {
+    this.kicks++;
     const w = this.ctx.water;
     const K = SPLASH.kick;
     const l = Math.hypot(k.dx, k.dz) || 1;
@@ -195,6 +206,7 @@ export class Interaction {
 
   /** a foot coming straight down: crater, crown, ring wave */
   stomp(x: number, z: number, power: number, wind = 0) {
+    this.stomps++;
     const w = this.ctx.water;
     const speed = 6.5 * (1 + G.windupGain * wind);
     if (w) {
@@ -207,22 +219,27 @@ export class Interaction {
   update() {
     const t = now();
     for (const s of this.pointers.values()) {
-      // spray flung off a fast sweep (not right after a kick: the kick already threw this water)
-      if (s.frameA && s.frameB && s.frameSpeed > SPLASH.sweep.sprayThreshold && t - s.lastKick > 0.35) {
+      // a curl of spray lifted off every sweep, growing with speed (not right after a kick: it threw this water).
+      // Short frames accumulate their path until there is enough to emit, so slow trails still answer.
+      const S = SPLASH.sweep;
+      let consumed = true;
+      if (s.frameA && s.frameB && s.frameSpeed > S.sprayThreshold && t - s.lastKick > 0.35) {
         const len = Math.hypot(s.frameB.x - s.frameA.x, s.frameB.z - s.frameA.z);
-        const f = Math.min(1, (s.frameSpeed - SPLASH.sweep.sprayThreshold) / 6);
-        const count = Math.round(Math.min(SPLASH.sweep.perMetre * Math.min(len, 3) * f, SPLASH.sweep.maxPerFrame * 65536) * (this.sim.count / 65536));
-        if (count > 8) {
+        const f = Math.min(1, (s.frameSpeed - S.sprayThreshold) / S.fullSpeed);
+        const count = Math.round(Math.min(S.perMetre * Math.min(len, 3) * (S.slowShare + (1 - S.slowShare) * f), S.maxPerFrame * 65536) * (this.sim.count / 65536));
+        if (count >= 6) {
           const y = this.ctx.water?.heightAt(s.frameA.x, s.frameA.z) ?? WATER_LEVEL;
           const sp = Math.hypot(s.frameVx, s.frameVz) || 1;
           this.sim.emit({
-            type: EM.SWEEP, count, x: s.frameA.x, y, z: s.frameA.z, width: SPLASH.sweep.radius,
-            dirX: s.frameVx / sp, dirZ: s.frameVz / sp, speed: s.frameSpeed, power: 0.35 + 0.65 * f,
+            type: EM.SWEEP, count, x: s.frameA.x, y, z: s.frameA.z, width: S.radius,
+            dirX: s.frameVx / sp, dirZ: s.frameVz / sp, speed: s.frameSpeed, power: 0.25 + 0.75 * f,
             e3: [s.frameB.x, s.frameB.z, s.frameVx, s.frameVz],
-          }, 2.5);
-        }
+          }, 2.2);
+          this.sim.agitate(s.frameB.x, s.frameB.z, f);
+        } else if (len < 1.5) consumed = false;
       }
-      s.frameA = s.frameB = null;
+      if (consumed) s.frameA = null;
+      s.frameB = null;
       s.frameSpeed = 0;
       // wind-up: the water trembles around a held press
       if (s.down && s.travel < G.tapSlop && s.last && t - s.lastPulse > 0.11) {

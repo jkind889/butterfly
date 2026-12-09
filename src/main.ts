@@ -107,8 +107,10 @@ async function boot() {
   } as Ctx;
   u.presetMix.value = ctx.preset === 'coral' ? 1 : 0;
 
+  // Adaptive resolution: `resScale` drops when frames run long and recovers when there is headroom.
+  let resScale = 1;
   const measure = () => {
-    const dpr = Math.min(window.devicePixelRatio || 1, quality.dpr);
+    const dpr = Math.min(window.devicePixelRatio || 1, quality.dpr) * resScale;
     const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
     const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
     ctx.size.width = w;
@@ -197,6 +199,10 @@ async function boot() {
   let frames = 0;
   let fps = 60;
   let fpsT = last;
+  let slow = 0;
+  let fast = 0;
+  let upshifts = 0; // bounded, so a machine on the edge settles instead of oscillating
+  const adaptive = !navigator.webdriver && !params.has('fixed');
   const loop = (now: number) => {
     requestAnimationFrame(loop);
     const raw = Math.min(0.1, (now - last) / 1000);
@@ -210,6 +216,12 @@ async function boot() {
       fps = (frames * 1000) / (now - fpsT);
       frames = 0;
       fpsT = now;
+      if (adaptive) {
+        slow = fps < 48 ? slow + 1 : 0;
+        fast = fps > 58 ? fast + 1 : 0;
+        if (slow >= 2 && resScale > 0.55) { resScale = Math.max(0.55, resScale * 0.85); slow = 0; resize(); }
+        else if (fast >= 8 && resScale < 1 && upshifts < 2) { resScale = Math.min(1, resScale / 0.9); fast = 0; upshifts++; resize(); }
+      }
     }
     if (ctx.clock.frame === 3 || (ctx.clock.paused && frames === 3)) veil.classList.add('gone');
   };

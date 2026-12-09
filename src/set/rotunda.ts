@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { CANOPY, DEG, ROTUNDA, canopyUnderside } from '../core/layout';
-import { Soup, archOutline, band, bend, box, extrude, lathe, latheVar, rectOutline, type Geo } from './geom';
+import { Soup, archOutline, band, bend, box, extrude, fixWinding, lathe, latheVar, rectOutline, type Geo } from './geom';
 import { Hull, chamfer, footprint, rng } from './rocks';
 
 /**
@@ -62,6 +62,30 @@ function segmentalOutline(x0: number, x1: number, y0: number, y1: number, rise: 
   return pts;
 }
 
+/** quads lining an opening along a 2D path (bay space), from z0 to z1, facing into the opening */
+function goldLining(path: THREE.Vector2[], z0: number, z1: number): Geo {
+  const s = new Soup();
+  for (let i = 0; i < path.length - 1; i++) {
+    const p = path[i], q = path[i + 1];
+    const dx = q.x - p.x, dy = q.y - p.y;
+    const l = Math.hypot(dx, dy);
+    if (l < 1e-6) continue;
+    const n = new THREE.Vector3(dy / l, -dx / l, 0);
+    s.quad(new THREE.Vector3(p.x, p.y, z0), new THREE.Vector3(q.x, q.y, z0), new THREE.Vector3(q.x, q.y, z1), new THREE.Vector3(p.x, p.y, z1), n);
+  }
+  const g = s.build();
+  fixWinding(g);
+  return g;
+}
+
+/** two slim pilaster strips either side of bay boundary u, on a shared base, under a shared capital */
+function pilasterPair(u: number, capTop: number, out: Geo[]) {
+  out.push(box(u - 0.26, u + 0.26, 0, 0.3, 0, 0.2, { ny: true }));
+  out.push(box(u - 0.2, u - 0.06, 0.3, capTop, 0, 0.15, { ny: true, py: true }));
+  out.push(box(u + 0.06, u + 0.2, 0.3, capTop, 0, 0.15, { ny: true, py: true }));
+  out.push(box(u - 0.28, u + 0.28, capTop, capTop + 0.17, 0, 0.22));
+}
+
 function tierBays(R: number, n: number, build: (b: number, i: number) => Partial<Buckets>, out: Buckets) {
   const b = (R * SPAN * DEG) / n;
   for (let i = 0; i < n; i++) {
@@ -92,34 +116,37 @@ export function buildRotunda(): Buckets {
   tierBays(R1, lower.bays, (b) => {
     const cx = b / 2;
     const nw = Math.min(1.08, b * 0.56);
-    const spring = Math.min(2.35, capTop - nw / 2 - 0.45);
-    const dN = 0.24;
+    const spring = Math.min(2.05, capTop - nw / 2 - 0.62);
+    const dN = 0.4;
     const plaster: Geo[] = [];
     const gold: Geo[] = [];
-    // face plate with the niche notch (its notch sides are the niche reveals)
-    plaster.push(extrude(notchedPanel(b, H1 + OV, cx, nw, spring), [], -dN, 0, { back: false, skipBoxEdges: true }));
+    // face plate with the niche notch (its notch sides are the niche reveals). The notch is 1 cm wider than the
+    // niche so the gold lining below sits in front of the plaster reveal (no coplanar faces)
+    plaster.push(extrude(notchedPanel(b, H1 + OV, cx, nw + 0.02, spring), [], -dN, 0, { back: false, skipBoxEdges: true }));
     // wall body behind: its front face is the niche back, its back face the exterior
     plaster.push(box(0, b, 0, H1 + OV, -T1, -dN, { px: true, nx: true, py: true, ny: true }));
-    // thin gold line hugging the arch
-    gold.push(band(archPath(cx, nw, 0.0, spring, 0.065), 0.034, 0, 0.012));
-    // rectangular panel moulding around the niche (open at the floor)
-    const px0 = 0.3, px1 = b - 0.3, py1 = capTop - 0.22;
-    plaster.push(band([v2(px0, 0.02), v2(px0, py1), v2(px1, py1), v2(px1, 0.02)], 0.03, 0, 0.016));
-    // engaged pilaster at the bay boundary: base, shaft, capital
-    plaster.push(box(-0.2, 0.2, 0, 0.3, 0, 0.15, { ny: true }));
-    plaster.push(box(-0.155, 0.155, 0.3, capTop, 0, 0.11, { ny: true, py: true }));
-    plaster.push(box(-0.21, 0.21, capTop, capTop + 0.16, 0, 0.17));
+    // gold border: a lining on the first few cm of the reveal + a narrow band on the face around the opening
+    gold.push(goldLining(archPath(cx, nw, 0.0, spring, 0.0, 28), -0.075, 0.0));
+    gold.push(band(archPath(cx, nw, 0.0, spring, 0.022, 28), 0.05, 0, 0.018));
+    // raised rectangular panel moulding above the niche, and a tall outline framing the bay field
+    const top = spring + nw / 2;
+    const qx0 = cx - nw / 2 - 0.06, qx1 = cx + nw / 2 + 0.06, qy0 = top + 0.17, qy1 = capTop - 0.12;
+    plaster.push(band([v2(qx0, qy0), v2(qx1, qy0), v2(qx1, qy1), v2(qx0, qy1)], 0.075, 0, 0.07, true));
+    const px0 = 0.36, px1 = b - 0.36, py1 = top + 0.07;
+    plaster.push(band([v2(px0, 0.2), v2(px0, py1), v2(px1, py1), v2(px1, 0.2)], 0.06, 0, 0.045));
+    // paired pilaster strips at the bay boundary on a shared base, under a shared capital
+    pilasterPair(0, capTop, plaster);
     // plinth strips either side of the niche
-    plaster.push(box(0.2, cx - nw / 2 - 0.11, 0, 0.2, 0, 0.045, { ny: true }));
-    plaster.push(box(cx + nw / 2 + 0.11, b - 0.2, 0, 0.2, 0, 0.045, { ny: true }));
+    plaster.push(box(0.27, cx - nw / 2 - 0.08, 0, 0.2, 0, 0.05, { ny: true }));
+    plaster.push(box(cx + nw / 2 + 0.08, b - 0.27, 0, 0.2, 0, 0.05, { ny: true }));
     return { plaster, gold };
   }, out);
   // last pilaster + frieze band over the full arc
   {
     const L = R1 * SPAN * DEG;
-    out.plaster.push(bend(box(L - 0.2, L + 0.2, 0, 0.3, 0, 0.15, { ny: true }), R1, ROTUNDA.arcStart));
-    out.plaster.push(bend(box(L - 0.155, L + 0.155, 0.3, capTop, 0, 0.11, { ny: true, py: true }), R1, ROTUNDA.arcStart));
-    out.plaster.push(bend(box(L - 0.21, L + 0.21, capTop, capTop + 0.16, 0, 0.17), R1, ROTUNDA.arcStart));
+    const last: Geo[] = [];
+    pilasterPair(L, capTop, last);
+    for (const g of last) out.plaster.push(bend(g, R1, ROTUNDA.arcStart));
     out.plaster.push(bend(box(0, L, capTop + 0.16, H1 + OV, 0, 0.05, { px: true, nx: true, py: true }), R1, ROTUNDA.arcStart));
     antae(R1, 0, H1 + OV, -T1, 0.13, out.plaster);
   }
@@ -225,34 +252,22 @@ export function buildRotunda(): Buckets {
     const { innerR, outerR, soffitIn, y0, y1, y1Back, slabTop, crown } = CANOPY;
     const smooth = (e0: number, e1: number, x: number) => { const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
     const front = (a: number) => 180 - Math.abs(((a % 360) + 540) % 360 - 180); // 0 at the front centre (a = 180), 180 at the back
+    // One swept profile: conical soffit → thick plain fascia → step back (lip) → shadowed neck → second disc → last
+    // small tier → roof falling to the hole. Behind the rotunda every tier collapses to the low back rim.
+    const C = crown;
     out.plaster.push(latheVar((a) => {
       const f = front(a);
-      const top = y1Back + (y1 - y1Back) * (1 - smooth(70, 110, f));
+      const k = 1 - smooth(C.halfArc - 30, C.halfArc + 10, f); // 1 over the visible arc, 0 behind
+      const L = (v: number) => y1Back + (v - y1Back) * k;
       const chip = damage(a, RIM_CHIPS) * 0.24;
-      return [[innerR, soffitIn], [outerR - chip, y0 - chip * 0.15], [outerR, y0 + chip * 0.9], [outerR, top], [innerR, slabTop]];
-    }, 0, 360, 720));
-    // crown: slotted parapet over the entrance (blind slots read as the dark band with posts)
-    {
-      const R = crown.outerR, T = crown.outerR - crown.innerR;
-      const L = 2 * crown.halfArc * DEG * R;
-      const c0 = crown.y0, c1 = crown.y1 - 0.12;
-      const s0 = c1 - 0.42, s1 = c1 - 0.12;
-      const pitch = 0.6, w = 0.42;
-      const n = Math.floor(L / pitch);
-      const off = (L - n * pitch) / 2;
-      const holes = Array.from({ length: n }, (_, i) => rectOutline(off + (i + 0.5) * pitch - w / 2, off + (i + 0.5) * pitch + w / 2, s0, s1));
-      const dS = 0.16;
-      const parts: Geo[] = [
-        extrude(rectOutline(0, L, c0, c1), holes, 0, dS, { front: false }),
-        box(0, L, c0, c1, dS, T, { py: true, ny: true, px: true, nx: true }),
-        box(-0.05, L + 0.05, c1, crown.y1, -0.05, T + 0.05, { ny: false }),
-        box(-0.05, L + 0.05, s0 - 0.05, s0, -0.03, 0, {}),
+      const yF = L(y1), yN = L(C.y0), yU = L(C.y1), yT = L(C.top);
+      const rN = outerR - C.lip * k, rU = outerR - (outerR - C.outerR) * k, rT = outerR - (outerR - C.topR) * k;
+      return [
+        [innerR, soffitIn], [outerR - chip, y0 - chip * 0.15], [outerR, y0 + chip * 0.9], [outerR, yF],
+        [rN, yF], [rN, yN], [rU, yN], [rU, yU], [rT, yU], [rT, yT],
+        [innerR + 0.5, Math.max(slabTop + 0.25, yT - 0.6 * k)], [innerR, slabTop],
       ];
-      for (const g of parts) out.plaster.push(bend(g, R, 180 - crown.halfArc));
-      // close the parapet's ends (the plate's end faces are its box edges; the slab behind needs caps)
-      out.plaster.push(bend(box(-0.001, 0.0, c0, c1, 0, T, { px: true, py: true, ny: true, pz: true, nz: true }), R, 180 - crown.halfArc));
-      out.plaster.push(bend(box(L, L + 0.001, c0, c1, 0, T, { nx: true, py: true, ny: true, pz: true, nz: true }), R, 180 - crown.halfArc));
-    }
+    }, 0, 360, 720));
   }
   return out;
 }

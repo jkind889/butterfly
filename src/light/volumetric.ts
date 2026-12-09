@@ -7,10 +7,13 @@ import type { Ctx, Effect } from '../core/types';
 /**
  * Volumetric sun shafts + aerial perspective (effect order 200).
  *  1. low-res march (½ res, or ⅓ at mid): from the camera through reconstructed depth, sampling the sun shadow map
- *     with per-pixel jitter (interleaved gradient noise, rotated per frame) → in-scattered light + transmittance.
- *     Density is thicker inside the rotunda volume (so shafts read under the canopy) and falls off with height.
- *     Beyond the march range: analytic exponential height fog toward the horizon.
- *  2. full-res composite: depth-aware (bilateral) 3×3 upsample of the low-res result, scene × T + inscatter.
+ *     with per-pixel jitter (interleaved gradient noise, shifted per frame) → in-scattered light + transmittance.
+ *     The dense air lives only where the set is in shade — under the canopy ring and in the oculus light well — so the
+ *     lit beams (arcade openings, windows, the oculus, under the canopy rim) read as shafts against shadowed air
+ *     instead of a general veil. Beyond the march range: analytic exponential height fog toward the horizon.
+ *  2. temporal resolve: reproject last frame's result through depth, clip it to the current neighbourhood's
+ *     colour box (mean ± k·σ) and blend → the per-frame jitter averages out instead of crawling.
+ *  3. depth-aware 3×3 blur, then the full-res composite: bilateral upsample, scene × T + inscatter.
  */
 export interface VolumetricParams {
   inside: { value: number };
@@ -29,6 +32,12 @@ export function createVolumetric(ctx: Ctx, params: VolumetricParams): Effect & {
   const steps = !march ? 0 : ctx.quality.tier === 'high' ? 30 : 20;
   let low = makeTarget(1, 1);
   let low2 = makeTarget(1, 1);
+  // temporal history (ping-pong, linear-filtered so reprojection can sample between texels)
+  let hist = [makeTarget(1, 1), makeTarget(1, 1)];
+  let histIdx = 0;
+  let histValid = false;
+  const prevViewProj = new THREE.Matrix4();
+  const temporal = march && !ctx.reducedMotion;
   let lowW = 1;
   let lowH = 1;
 
@@ -67,10 +76,12 @@ export function createVolumetric(ctx: Ctx, params: VolumetricParams): Effect & {
       // density per metre at p
       float density(vec3 p){
         float r = length(p.xz);
-        // the rotunda volume: under the canopy, inside the arcade ring
-        float inside = (1.0 - smoothstep(10.5, 14.0, r)) * (1.0 - smoothstep(8.5, 11.0, p.y));
+        // ceiling of the shaded volume: the canopy soffit (6.1 m at the hole → 6.75 m at the rim), rising into the
+        // oculus light well inside the drum
+        float ceil = mix(7.0, 6.1 + 0.17 * (r - 6.2), smoothstep(5.4, 6.4, r));
+        float inside = (1.0 - smoothstep(9.4, 10.6, r)) * (1.0 - smoothstep(ceil - 0.6, ceil + 0.3, p.y));
         float hfall = exp(-max(p.y, 0.0) / uFogHeight);
-        return mix(uOutside * hfall, uInside * (0.55 + 0.45 * hfall), inside);
+        return mix(uOutside * hfall, uInside * (0.6 + 0.4 * hfall), inside);
       }
       void main(){
         ivec2 full = ivec2(gl_FragCoord.xy) * SCALE;
@@ -110,6 +121,57 @@ export function createVolumetric(ctx: Ctx, params: VolumetricParams): Effect & {
           T *= Tf;
         }
         gl_FragColor = vec4(scat, T);
+      }`,
+    depthTest: false,
+    depthWrite: false,
+  });
+
+  // temporal resolve: history reprojected through this frame's depth, variance-clipped to the current neighbourhood
+  const resolveMat = new THREE.ShaderMaterial({
+    defines: { SCALE: scale },
+    uniforms: {
+      tCur: { value: null },
+      tHist: { value: null },
+      tDepth: { value: null },
+      uProjInverse: ctx.u.projInverse,
+      uViewInverse: ctx.u.viewInverse,
+      uCameraPos: ctx.u.cameraPos,
+      uPrevViewProj: { value: prevViewProj },
+      uBlend: { value: 1 },
+    },
+    vertexShader: FULLSCREEN_VERT,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      uniform sampler2D tCur, tHist, tDepth;
+      uniform vec3 uCameraPos;
+      uniform mat4 uPrevViewProj;
+      uniform float uBlend;
+      ${DEPTH_GLSL}
+      void main(){
+        ivec2 c = ivec2(gl_FragCoord.xy);
+        ivec2 lmax = textureSize(tCur, 0) - 1;
+        vec4 m1 = vec4(0.0), m2 = vec4(0.0);
+        vec4 cur = texelFetch(tCur, c, 0);
+        for (int y = -1; y <= 1; y++){
+          for (int x = -1; x <= 1; x++){
+            vec4 v = texelFetch(tCur, clamp(c + ivec2(x, y), ivec2(0), lmax), 0);
+            m1 += v; m2 += v * v;
+          }
+        }
+        m1 /= 9.0;
+        vec4 sigma = sqrt(max(m2 / 9.0 - m1 * m1, 0.0));
+        ivec2 full = c * SCALE;
+        float depth = texelFetch(tDepth, min(full, textureSize(tDepth, 0) - 1), 0).r;
+        vec2 uv = (vec2(full) + 0.5) / vec2(textureSize(tDepth, 0));
+        vec3 wp = worldPosFromDepth(uv, min(depth, 0.9999));
+        if (depth >= 0.999999) wp = uCameraPos + normalize(wp - uCameraPos) * 1000.0;
+        vec4 pc = uPrevViewProj * vec4(wp, 1.0);
+        vec2 puv = pc.xy / pc.w * 0.5 + 0.5;
+        float a = uBlend;
+        if (pc.w <= 0.0 || any(lessThan(puv, vec2(0.0))) || any(greaterThan(puv, vec2(1.0)))) a = 1.0;
+        vec4 h = texture2D(tHist, puv);
+        h = clamp(h, m1 - 1.25 * sigma, m1 + 1.25 * sigma);
+        gl_FragColor = mix(h, cur, a);
       }`,
     depthTest: false,
     depthWrite: false,
@@ -206,16 +268,33 @@ export function createVolumetric(ctx: Ctx, params: VolumetricParams): Effect & {
       lowH = Math.max(1, Math.ceil(height / scale));
       low.dispose();
       low2.dispose();
+      for (const t of hist) t.dispose();
       low = makeTarget(lowW, lowH, { filter: THREE.NearestFilter });
       low2 = makeTarget(lowW, lowH, { filter: THREE.NearestFilter });
+      hist = [makeTarget(lowW, lowH), makeTarget(lowW, lowH)];
+      histValid = false;
       compMat.uniforms.uLowSize.value.set(lowW, lowH);
     },
     render({ renderer, input, output }) {
       const depth = ctx.pipeline.main.depthTexture;
       marchMat.uniforms.tDepth.value = depth;
-      marchMat.uniforms.uFrame.value = ctx.reducedMotion ? 0 : ctx.clock.frame % 64;
+      marchMat.uniforms.uFrame.value = temporal ? ctx.clock.frame % 64 : 0;
       fsq.render(renderer, low, marchMat);
-      blurMat.uniforms.tVol.value = low.texture;
+      let vol = low.texture;
+      if (temporal) {
+        const dst = hist[histIdx];
+        resolveMat.uniforms.tCur.value = low.texture;
+        resolveMat.uniforms.tHist.value = hist[1 - histIdx].texture;
+        resolveMat.uniforms.tDepth.value = depth;
+        resolveMat.uniforms.uBlend.value = histValid ? 0.1 : 1;
+        fsq.render(renderer, dst, resolveMat);
+        vol = dst.texture;
+        histIdx = 1 - histIdx;
+        histValid = true;
+        const cam = ctx.camera;
+        prevViewProj.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+      }
+      blurMat.uniforms.tVol.value = vol;
       blurMat.uniforms.tDepth.value = depth;
       fsq.render(renderer, low2, blurMat);
       compMat.uniforms.tColor.value = input;

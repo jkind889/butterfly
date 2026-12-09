@@ -123,6 +123,13 @@ export class Rig {
     const dist = this.heroPos.distanceTo(this.heroTarget);
     const halfW = CAMERA.hero.fitWidth / 2;
     let vfov = (2 * Math.atan(halfW / dist / aspect)) / DEG;
+    // optional `fitHeight`: on screens less wide than the reference, don't open up more than this many metres
+    // vertically (crop the flanks instead), but never show less than `minWidth` of the width
+    const fitH = (CAMERA.hero as { fitHeight?: number }).fitHeight;
+    if (fitH) {
+      const minW = ((CAMERA.hero as { minWidth?: number }).minWidth ?? CAMERA.hero.fitWidth * 0.8) / 2;
+      vfov = Math.min(vfov, Math.max((2 * Math.atan(fitH / 2 / dist)) / DEG, (2 * Math.atan(minW / dist / aspect)) / DEG));
+    }
     vfov = THREE.MathUtils.clamp(vfov, 12, 58);
     cam.fov = THREE.MathUtils.lerp(vfov, Math.min(58, vfov * 1.25), t);
     cam.updateProjectionMatrix();

@@ -9,13 +9,14 @@ import { PARTICLE_GLSL, type ParticleSim } from './sim';
 /** Shared vertex logic for particle sprites: fetch state, expand a camera-facing quad with a minimum pixel size. */
 const SPRITE_VERT = /* glsl */ `
 uniform sampler2D tPos, tVel, tAux;
-uniform float uSide, uMinPx, uFocal;
+uniform float uSide, uMinPx, uFocal, uFocalFull, uBeadPx;
 ${PARTICLE_GLSL}
 out vec2 vQ;
 out vec3 vCenter;
 out float vRad;
 out float vTrue;
 out float vFlat;
+out float vBlur;
 void main(){
   int id = gl_InstanceID; int side = int(uSide);
   ivec2 c = ivec2(id % side, id / side);
@@ -28,13 +29,17 @@ void main(){
   if (kind == K_SHEET) rad = clamp(texelFetch(tAux, c, 0).g * P.w * 1.5, rad, 0.08);
   vec4 vc = viewMatrix * vec4(P.xyz, 1.);
   float dist = max(0.05, -vc.z);
+  // beads smaller than a pixel or so are drawn by the bead/glint pass instead (smoothing them makes cotton)
+  if (kind == K_DROP && rad0 * uFocalFull / dist < uBeadPx) { gl_Position = vec4(2., 2., 2., 1.); return; }
   float rEff = max(rad, uMinPx * dist / uFocal);
   // fast drops streak a little along their motion (screen-aligned stretch keeps beads round when slow)
   vec3 vv = (viewMatrix * vec4(V.xyz, 0.)).xyz;
   vec2 sv = vv.xy; float sl = length(sv);
   vec2 ax = sl > 1e-4 ? sv / sl : vec2(1., 0.);
   float stretch = 1. + min(sl * 0.004 / rEff, 0.6) * step(K_DROP - 0.5, kind) * step(kind, K_DROP + 0.5);
-  vFlat = kind == K_SHEET ? 0.35 : 0.8;
+  vFlat = kind == K_SHEET ? 0.35 : 0.85;
+  // smoothing radius: a sheet is a smooth film, a bead stays round
+  vBlur = kind == K_SHEET ? 1.25 : 0.45;
   vec2 q = position.xy;
   vec2 off = ax * (dot(q, ax) * stretch) + vec2(-ax.y, ax.x) * dot(q, vec2(-ax.y, ax.x));
   vQ = q;
@@ -85,6 +90,8 @@ export class FluidRenderer {
   private blurMat: THREE.ShaderMaterial;
   private compMat: THREE.ShaderMaterial;
   private mistMat: THREE.ShaderMaterial;
+  private beadMat: THREE.ShaderMaterial;
+  private beadScene = new THREE.Scene();
   private sprites: THREE.Mesh;
   private mist: THREE.Points;
   private spriteScene = new THREE.Scene();
@@ -112,8 +119,8 @@ export class FluidRenderer {
 
     const spriteUniforms = {
       tPos: { value: null as THREE.Texture | null }, tVel: { value: null as THREE.Texture | null }, tAux: { value: null as THREE.Texture | null },
-      uSide: { value: sim.side }, uMinPx: { value: R.minPx[tier] }, uFocal: { value: 1 },
-      tScene: { value: null as THREE.Texture | null }, uSceneScale: { value: 1 },
+      uSide: { value: sim.side }, uMinPx: { value: R.minPx[tier] }, uFocal: { value: 1 }, uFocalFull: { value: 1 }, uBeadPx: { value: R.beadPx },
+      tScene: { value: null as THREE.Texture | null }, uSceneScale: { value: 1 }, uSheetT: { value: R.sheetThickness },
       uNear: ctx.u.cameraNear, uFar: ctx.u.cameraFar, uProj: ctx.u.projMatrix,
     };
     this.depthMat = new THREE.ShaderMaterial({
@@ -123,7 +130,7 @@ export class FluidRenderer {
         precision highp float;
         uniform sampler2D tScene; uniform float uSceneScale; uniform mat4 uProj;
         ${LINEARIZE_GLSL}
-        in vec2 vQ; in vec3 vCenter; in float vRad; in float vTrue; in float vFlat;
+        in vec2 vQ; in vec3 vCenter; in float vRad; in float vTrue; in float vFlat; in float vBlur;
         void main(){
           float d2 = dot(vQ, vQ);
           if (d2 > 1.) discard;
@@ -131,7 +138,7 @@ export class FluidRenderer {
           float lin = -vp.z;
           float scene = linDepth(texelFetch(tScene, ivec2(gl_FragCoord.xy * uSceneScale), 0).r);
           if (lin > scene + 0.02) discard;
-          gl_FragColor = vec4(lin, vRad, 0., 1.);
+          gl_FragColor = vec4(lin, vRad * vBlur, 0., 1.);
         }`,
       depthTest: true,
       depthWrite: true,
@@ -141,9 +148,9 @@ export class FluidRenderer {
       vertexShader: SPRITE_VERT,
       fragmentShader: /* glsl */ `
         precision highp float;
-        uniform sampler2D tScene; uniform float uSceneScale;
+        uniform sampler2D tScene; uniform float uSceneScale, uSheetT;
         ${LINEARIZE_GLSL}
-        in vec2 vQ; in vec3 vCenter; in float vRad; in float vTrue; in float vFlat;
+        in vec2 vQ; in vec3 vCenter; in float vRad; in float vTrue; in float vFlat; in float vBlur;
         void main(){
           float d2 = dot(vQ, vQ);
           if (d2 > 1.) discard;
@@ -152,7 +159,10 @@ export class FluidRenderer {
           if (lin > scene + 0.05) discard;
           // conserve water: an enlarged (distant) sprite spreads the same volume thinner, with a floor so it still reads
           float k = max((vTrue * vTrue) / (vRad * vRad), 0.08);
-          gl_FragColor = vec4(2. * vTrue * sqrt(1. - d2) * k, 0., 0., 1.);
+          // a sheet patch is a few mm of film (thinning as it stretches); drops are spheres
+          float t = vFlat < 0.5 ? uSheetT * sqrt(clamp(vTrue / vRad, 0.15, 1.)) * (1. - d2) * 1.6
+                                : 2. * vTrue * sqrt(1. - d2) * k;
+          gl_FragColor = vec4(t, 0., 0., 1.);
         }`,
       blending: THREE.CustomBlending,
       blendEquation: THREE.AddEquation,
@@ -221,7 +231,7 @@ export class FluidRenderer {
         uFogColor: ctx.u.fogColor, uFogDensity: ctx.u.fogDensity,
         uWaterTint: ctx.u.waterTint, uWaterDeep: ctx.u.waterDeep,
         uDebug: { value: Number(new URLSearchParams(location.search).get('sdebug') ?? 0) },
-        uAbsorb: { value: R.absorb }, uAeration: { value: R.aeration }, uRefract: { value: R.refraction },
+        uAbsorb: { value: R.absorb }, uAeration: { value: R.aeration }, uRefract: { value: R.refraction }, uGlint: { value: R.glint },
         ...sunShadowUniforms(ctx),
       },
       vertexShader: FULLSCREEN_VERT,
@@ -233,7 +243,7 @@ export class FluidRenderer {
         uniform vec2 uFluidRes; uniform vec4 uRect;
         uniform mat4 uProjInverse, uViewInverse, uViewMatrix;
         uniform vec3 uCameraPos, uSunDir, uSunColor, uSkyZenith, uSkyHorizon, uAmbSky, uAmbGround, uFogColor, uWaterTint, uWaterDeep;
-        uniform float uFogDensity, uAbsorb, uAeration, uRefract, uDebug;
+        uniform float uFogDensity, uAbsorb, uAeration, uRefract, uDebug, uGlint;
         ${LINEARIZE_GLSL}
         ${SUN_SHADOW_GLSL}
 
@@ -285,42 +295,45 @@ export class FluidRenderer {
           vec3 L = normalize(uSunDir);
 
           float T = texture2D(tThick, vUv).r;                 // metres of water along the ray
-          float cover = smoothstep(0.0, 0.0025, T);
+          float cover = smoothstep(0.0, 0.002, T);
 
-          // refraction: offset the background by the normal, absorbed by the water body
-          vec2 ruv = clamp(vUv - nV.xy * uRefract * clamp(T * 12. + 0.15, 0., 1.), vec2(0.001), vec2(0.999));
+          // refraction: a thin film barely bends the background (it stays crisp); thick rims and beads act as
+          // lenses and pull in — and invert — what is around them
+          float lens = smoothstep(0.003, 0.035, T);
+          vec2 ruv = clamp(vUv - nV.xy * uRefract * (0.12 + 0.88 * lens), vec2(0.001), vec2(0.999));
           vec3 behind = texture2D(tInput, ruv).rgb;
-          vec3 absorb = exp(-(vec3(1.) - uWaterTint) * uAbsorb * min(T, 0.07));
+          vec3 absorb = exp(-(vec3(1.) - uWaterTint) * uAbsorb * min(T, 0.12));
           vec3 trans = behind * absorb;
 
           float shadow = sunShadow(W);
           float NdotV = clamp(dot(N, Vw), 0., 1.);
-          float F = 0.04 + 0.96 * pow(1. - NdotV, 4.);
+          float F = 0.02 + 0.98 * pow(1. - NdotV, 5.);
           vec3 R = reflect(-Vw, N);
           vec3 refl = skyRad(R);
 
-          // hard HDR sun glint (GGX, glassy)
+          // hard HDR sun glint (GGX, glassy): bright enough to fire bloom
           vec3 H = normalize(L + Vw);
           float NdotH = clamp(dot(N, H), 0., 1.), NdotL = clamp(dot(N, L), 0., 1.);
-          float a2 = 0.0035;
+          // unresolved curvature at a distance widens the glint lobe, so far sheets still sparkle
+          float a2 = mix(0.0016, 0.012, smoothstep(6., 22., length(W - uCameraPos)));
           float D = a2 / (3.14159 * pow(NdotH * NdotH * (a2 - 1.) + 1., 2.));
-          float Fs = 0.02 + 0.98 * pow(1. - clamp(dot(H, Vw), 0., 1.), 5.);
-          vec3 spec = uSunColor * min(D * Fs * NdotL * 0.25, 60.) * shadow;
+          float Fs = 0.05 + 0.95 * pow(1. - clamp(dot(H, Vw), 0., 1.), 5.);
+          vec3 spec = uSunColor * min(D * Fs * NdotL * uGlint, 250.) * shadow;
 
-          // aerated water scatters: dense cores go white-ish, lit by sun + sky
+          // only genuinely aerated (thick) cores scatter white
           vec3 amb = mix(uAmbGround, uAmbSky, N.y * 0.5 + 0.5);
-          vec3 lit = amb * 1.2 + behind * 0.45 + uSunColor * (0.3 + 0.7 * NdotL) * shadow * 0.28;
-          float camDist = length(W - uCameraPos);
-          // far away, a splash reads as a bright mass of interfaces and glints rather than clear glass
-          float far = smoothstep(9., 26., camDist);
-          float dense = clamp((0.08 + 0.92 * smoothstep(0.04, 0.2, T)) * uAeration * mix(0.6, 1., far) + far * (0.35 + 0.4 * smoothstep(0.002, 0.02, T)), 0., 0.95);
-          vec3 white = lit * mix(uWaterTint, vec3(1.), 0.55);
+          vec3 lit = amb * 1.1 + behind * 0.35 + uSunColor * (0.3 + 0.7 * NdotL) * shadow * 0.3;
+          float dense = uAeration * smoothstep(0.05, 0.3, T);
+          vec3 white = lit * mix(uWaterTint, vec3(1.), 0.7);
           // light through a thin sheet toward the viewer (back-lit glow against a low sun)
           float back = pow(clamp(dot(-Vw, L), 0., 1.), 6.);
           vec3 glow = uSunColor * uWaterTint * back * shadow * (1. - exp(-T * 60.)) * 0.9;
 
           vec3 body = mix(trans, white, dense) + glow;
-          vec3 col = body * (1. - F) + refl * F * 1.25 + spec;
+          // thin tearing edges and rims catch the light: a bright reflective outline around the film
+          float edge = (1. - smoothstep(0.0008, 0.005, T)) * smoothstep(0.0, 0.0006, T);
+          float Fe = max(F, edge * 0.45);
+          vec3 col = body * (1. - Fe) + refl * Fe * 1.15 + spec;
 
           if (uDebug > 0.5) {
             gl_FragColor = vec4(uDebug < 1.5 ? N * 0.5 + 0.5 : uDebug < 2.5 ? vec3(T * 30.) : uDebug < 3.5 ? vec3(shadow) : refl, 1.);
@@ -362,8 +375,8 @@ export class FluidRenderer {
           vec4 P = texelFetch(tPos, c, 0), V = texelFetch(tVel, c, 0);
           float kind = pKind(V);
           bool mist = kind == K_MIST;
-          bool drop = kind == K_DROP && pRad(V) < 0.009;
-          if (P.w < 0. || !(mist || drop)) { gl_Position = vec4(2., 2., 2., 1.); gl_PointSize = 0.; return; }
+          bool drop = false;
+          if (P.w < 0. || !mist) { gl_Position = vec4(2., 2., 2., 1.); gl_PointSize = 0.; return; }
           vec4 A = texelFetch(tAux, c, 0);
           vec4 vc = viewMatrix * vec4(P.xyz, 1.);
           float dist = max(0.1, -vc.z);
@@ -415,6 +428,101 @@ export class FluidRenderer {
       depthWrite: false,
       transparent: true,
     });
+    // ---- beads: sub-pixel drops as tiny lenses + HDR sun glints (what makes thrown water glitter at a distance)
+    this.beadMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tPos: { value: null }, tVel: { value: null }, tInput: { value: null }, tScene: { value: null }, tFluid: { value: null },
+        uSide: { value: sim.side }, uFocal: { value: 1 }, uBeadPx: { value: R.beadPx }, uFluidScale: { value: 1 },
+        uNear: ctx.u.cameraNear, uFar: ctx.u.cameraFar, uTime: ctx.u.time,
+        uSunDir: ctx.u.sunDir, uSunColor: ctx.u.sunColor, uSkyZenith: ctx.u.skyZenith, uSkyHorizon: ctx.u.skyHorizon, uCameraPos: ctx.u.cameraPos,
+        uFogColor: ctx.u.fogColor, uFogDensity: ctx.u.fogDensity, uWaterTint: ctx.u.waterTint,
+        uGlintGain: { value: R.beadGlint }, uTwinkle: { value: R.beadTwinkle }, uSparse: { value: R.beadSparse }, uBody: { value: R.beadBody }, uBeadFloor: { value: R.beadFloor }, uSkyGlint: { value: R.beadSkyGlint },
+        ...sunShadowUniforms(ctx),
+      },
+      vertexShader: /* glsl */ `
+        uniform sampler2D tPos, tVel;
+        uniform float uSide, uFocal, uBeadPx, uTime, uGlintGain, uTwinkle, uSparse, uBody, uBeadFloor, uSkyGlint, uFogDensity;
+        uniform vec3 uSunDir, uSunColor, uSkyZenith, uSkyHorizon, uCameraPos, uFogColor, uWaterTint;
+        ${PARTICLE_GLSL}
+        ${SUN_SHADOW_GLSL}
+        out vec3 vGlint; out vec3 vSky; out float vA; out float vLin; out float vFog;
+        float h11(float x){ return fract(sin(x * 91.3458) * 47453.5453); }
+        void main(){
+          int id = gl_VertexID; int side = int(uSide);
+          ivec2 c = ivec2(id % side, id / side);
+          vec4 P = texelFetch(tPos, c, 0), V = texelFetch(tVel, c, 0);
+          float kind = pKind(V);
+          if (P.w < 0. || kind != K_DROP) { gl_Position = vec4(2., 2., 2., 1.); gl_PointSize = 0.; return; }
+          vec4 vc = viewMatrix * vec4(P.xyz, 1.);
+          float dist = max(0.1, -vc.z);
+          float rad = pRad(V);
+          float px = rad * uFocal / dist;
+          if (px >= uBeadPx) { gl_Position = vec4(2., 2., 2., 1.); gl_PointSize = 0.; return; }
+          vec3 Vw = normalize(uCameraPos - P.xyz);
+          vec3 L = normalize(uSunDir);
+          float cosA = dot(-Vw, L);                       // 1 = looking toward the sun through the drop
+          // a sphere always shows the sun somewhere: external reflection (weak, stronger at grazing) plus light
+          // refracted through the drop (strong when back-lit) and the internal-reflection bow (~42° from the antisolar point)
+          float bow = exp(-pow((cosA + 0.74) / 0.06, 2.)) * 0.35;
+          float G = 0.1 + 1.6 * pow(max(cosA, 0.), 3.) + bow;
+          float sh = sunShadow(P.xyz);
+          // drops wobble: the glint flickers. Mean stays 1, a few flare.
+          float h = h11(float(id) * 0.7131 + floor(uTime * 22. + float(id) * 0.37) * 1.731);
+          float tw = mix(1., pow(h, uSparse) * (uSparse + 1.), uTwinkle);
+          // apparent glint brightness falls off slower than physical (px²) so distant throws still glitter
+          float k = uGlintGain * tw * pow(px, 0.55);
+          vec3 sky = mix(uSkyHorizon, uSkyZenith, 0.5);
+          // in shade a drop still mirrors the bright sky
+          vec3 ge = uSunColor * (G * sh * k) + sky * (k * uSkyGlint);
+          float e = dot(ge, vec3(0.2126, 0.7152, 0.0722));
+          float spritePx = clamp(1.0 + 0.55 * sqrt(e), 1.0, 2.6);
+          vGlint = ge / (spritePx * spritePx * 0.8);
+          float fog = 1. - exp(-uFogDensity * dist);
+          vGlint *= 1. - fog;
+          vFog = fog;
+          vSky = mix(uSkyHorizon, uSkyZenith, 0.35);
+          vA = uBody * clamp((px * px) / (spritePx * spritePx) * 4., uBeadFloor, 1.);
+          vLin = dist;
+          gl_Position = projectionMatrix * vc;
+          gl_PointSize = spritePx * 2.;
+        }`,
+      fragmentShader: /* glsl */ `
+        precision highp float;
+        uniform sampler2D tInput, tScene, tFluid; uniform float uFluidScale; uniform vec3 uFogColor;
+        ${LINEARIZE_GLSL}
+        in vec3 vGlint; in vec3 vSky; in float vA; in float vLin; in float vFog;
+        void main(){
+          vec2 q = gl_PointCoord * 2. - 1.;
+          float r2 = dot(q, q);
+          if (r2 > 1.) discard;
+          ivec2 fc = ivec2(gl_FragCoord.xy);
+          float scene = linDepth(texelFetch(tScene, fc, 0).r);
+          if (vLin > scene + 0.05) discard;
+          float fl = texelFetch(tFluid, ivec2(gl_FragCoord.xy * uFluidScale), 0).r;
+          float occ = (fl > 0. && fl < vLin - 0.05) ? 0.4 : 1.;
+          // a drop is a tiny inverting lens: it shows what is above/below it swapped, ringed by sky reflection
+          vec3 inv = texelFetch(tInput, fc + ivec2(0, int(q.y * -9.)), 0).rgb;
+          vec3 body = mix(inv * 1.05, vSky, 0.3 + 0.4 * r2);
+          body = mix(body, uFogColor, vFog);
+          float a = vA * smoothstep(1., 0.35, r2) * occ;
+          vec3 glint = vGlint * exp(-4.5 * r2) * occ;
+          gl_FragColor = vec4(body * a + glint, a);
+        }`,
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.OneFactor,
+      blendDst: THREE.OneMinusSrcAlphaFactor,
+      depthTest: false,
+      depthWrite: false,
+      transparent: true,
+    });
+    const bgeo = new THREE.BufferGeometry();
+    bgeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(sim.count * 3), 3));
+    bgeo.setDrawRange(0, sim.count);
+    const beads = new THREE.Points(bgeo, this.beadMat);
+    beads.frustumCulled = false;
+    this.beadScene.add(beads);
+
     this.mist = new THREE.Points(mgeo, this.mistMat);
     this.mist.frustumCulled = false;
     this.mistScene.add(this.mist);
@@ -506,6 +614,7 @@ export class FluidRenderer {
     su.tVel.value = this.sim.vel;
     su.tAux.value = this.sim.aux;
     su.uFocal.value = focal;
+    su.uFocalFull.value = focalFull;
     su.tScene.value = sceneDepth;
     su.uSceneScale.value = 1 / this.scale;
     this.sprites.material = this.depthMat;
@@ -557,7 +666,21 @@ export class FluidRenderer {
     cu.uRect.value.set(rx, ry, rx + rw, ry + rh);
     this.fsq.render(renderer, output, this.compMat);
 
-    // 5 — mist on top
+    // 5 — beads + glints, then mist on top
+    const bd = this.beadMat.uniforms;
+    bd.tPos.value = this.sim.pos;
+    bd.tVel.value = this.sim.vel;
+    bd.tInput.value = input;
+    bd.tScene.value = sceneDepth;
+    bd.tFluid.value = this.blurB.texture;
+    bd.uFluidScale.value = this.scale;
+    bd.uFocal.value = focalFull;
+    renderer.setRenderTarget(output);
+    const ac0 = renderer.autoClear;
+    renderer.autoClear = false;
+    renderer.render(this.beadScene, cam);
+    renderer.autoClear = ac0;
+
     const mu = this.mistMat.uniforms;
     mu.tPos.value = this.sim.pos;
     mu.tVel.value = this.sim.vel;

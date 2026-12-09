@@ -17,7 +17,9 @@ export class Reflection {
   private v = new THREE.Vector3();
   private t = new THREE.Vector3();
   private n = new THREE.Vector3(0, 1, 0);
-  private p0 = new THREE.Vector3(0, WATER_LEVEL, 0);
+  /** the oblique clip sits a little under the rest plane (still above the stage top): wave-tilted lookups near a
+   *  waterline then find the base of the wall / rock rather than a sky-coloured gap under it */
+  private p0 = new THREE.Vector3(0, WATER_LEVEL - 0.05, 0);
   private rot = new THREE.Matrix4();
   enabled = true;
 

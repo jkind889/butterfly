@@ -32,6 +32,23 @@ export default function createWater(): Module {
         heightAt: (x: number, z: number) => sim.heightAt(x, z),
       };
       ctx.water = api;
+      // Kicks are normally turned into strokes by the splash module's interaction layer. When that module is absent
+      // (disabled, failed, `?off=splash`), the water still answers a kick with the same body motion — so the wave is
+      // never lost with the spray.
+      ctx.bus.on('kick', (k) => {
+        if (ctx.splash) return;
+        const l = Math.hypot(k.dx, k.dz) || 1;
+        const dx = k.dx / l, dz = k.dz / l;
+        const p = Math.max(0, Math.min(1, k.power));
+        const speed = Math.min(11.5, Math.max(2, k.speed));
+        const a0 = -0.6, a1 = 1.5, n = 6;
+        for (let i = 0; i < n; i++) {
+          const s0 = a0 + ((a1 - a0) * i) / n, s1 = a0 + ((a1 - a0) * (i + 1)) / n;
+          sim.addStroke({ ax: k.x + dx * s0, az: k.z + dz * s0, bx: k.x + dx * s1, bz: k.z + dz * s1, radius: 0.32, vx: dx * speed, vz: dz * speed, power: p });
+        }
+        sim.addImpulse({ x: k.x + dx * 0.9, z: k.z + dz * 0.9, radius: 0.7, dh: 0.05 * p, dvx: dx * speed * 0.35 * p, dvz: dz * speed * 0.35 * p, foam: 0.25 * p });
+        sim.addImpulse({ x: k.x - dx * 0.2, z: k.z - dz * 0.2, radius: 0.45, dh: -0.06 * p, foam: 0.3 * p });
+      });
       (window as any).__water = { sim, refl, surface };
     },
     update(dt: number) {

@@ -70,7 +70,7 @@ uniform vec2 uStrokeT;              // body path parameter at the start / end of
 uniform float uBowGain;
 
 /** sharp ring at the body's rim (m per sub-step): the high-frequency kick that seeds dispersive ripple trains */
-float strokeRim(vec2 x){
+float strokeRim(vec2 x, float gain){
   float dh = 0.0;
   for (int i = 0; i < MAX_STROKES; i++){
     if (i >= uStrokeN) break;
@@ -80,8 +80,8 @@ float strokeRim(vec2 x){
     vec2 pa = x - p0, ba = p1 - p0;
     float hh = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
     float d = length(pa - ba * hh);
-    float ring = exp(-pow((d - 0.75 * R) / (0.09 * R + 0.02), 2.0));
-    dh += B.w * min(spd / 5.0, 1.6) * 0.012 * (ring - 0.6 * exp(-pow(d / (0.5 * R), 2.0)));
+    float ring = exp(-pow((d - 0.8 * R) / (0.28 * R + 0.05), 2.0));
+    dh += B.w * min(spd / 5.0, 1.6) * gain * (ring - 0.6 * exp(-pow(d / (0.5 * R), 2.0)));
   }
   return dh;
 }
@@ -353,7 +353,7 @@ ${NOISE_GLSL}
 uniform highp sampler2D tRip;
 uniform highp sampler2D tForce;
 uniform float uForceScale, uShare;
-uniform float uC2, uBeta, uDamp, uVisc, uDryEps;
+uniform float uC2, uBeta, uDamp, uVisc, uDryEps, uThinDamp, uRimGain, uMaxEta;
 uniform vec2 uWind; uniform float uWindForce, uShelter, uChurn;
 float e(ivec2 c){ return texelFetch(tRip, cl(c), 0).r; }
 vec2 R(ivec2 c){ return texelFetch(tRip, cl(c), 0).rg; }
@@ -362,7 +362,7 @@ void main(){
   vec4 bC = Bd(c);
   vec4 s = S(c);
   float hC = depthOf(s.r, bedAt(c));
-  if (bC.a > 0.5 || hC < 0.004){ gl_FragColor = vec4(0.0); return; }
+  if (bC.a > 0.5 || hC < 0.002){ gl_FragColor = vec4(0.0); return; }
   vec2 C = R(c), E = R(c + ivec2(1, 0)), W = R(c + ivec2(-1, 0)), N = R(c + ivec2(0, 1)), So = R(c + ivec2(0, -1));
   float lapC = E.x + W.x + N.x + So.x - 4.0 * C.x;
   float lapE = e(c + ivec2(2, 0)) + C.x + e(c + ivec2(1, 1)) + e(c + ivec2(1, -1)) - 4.0 * E.x;
@@ -373,32 +373,40 @@ void main(){
   float lapV = E.y + W.y + N.y + So.y - 4.0 * C.y;
   float dx2 = uDx * uDx;
   float acc = uC2 * lapC / dx2 - uBeta * bih / (dx2 * dx2) - uDamp * C.y + uVisc * lapV / dx2;
-  // shallow water damps short waves harder
-  acc -= 3.0 * (1.0 - smoothstep(0.02, 0.08, hC)) * C.y;
+  // a film thinner than a few cm (wet/dry edges, kicked-away patches) damps ripples hard; the 7 cm stage film
+  // itself rings freely so a kick crosses the whole stage and comes back off the walls
+  acc -= uThinDamp * (1.0 - smoothstep(0.012, 0.035, hC)) * C.y;
   float v = C.y + uDt * acc;
   // forcing: share of splat + body displacement
   float fr = clamp(texelFetch(tForce, c, 0).r, -0.12, 0.12);
   v += uShare * fr * uForceScale / uDt;
   vec2 x = toWorld(vec2(c) + 0.5);
-  if (uStrokeN > 0) v += uShare * (strokeBow(x) + strokeRim(x)) / uDt;
+  if (uStrokeN > 0) v += (uShare * strokeBow(x) + strokeRim(x, uRimGain)) / uDt;
   // churned water stays rough: stochastic forcing where the shallow-water flow is violent (foam, shear, convergence)
   vec4 sW = S(c + ivec2(-1, 0)), sS = S(c + ivec2(0, -1));
   float div = (s.g - sW.g + s.b - sS.b) / uDx;
   float churn = clamp(s.a * 1.2 + abs(div) * 0.12 + length(vec2(s.g, s.b)) * 0.15 - 0.05, 0.0, 1.0);
-  float nh = hash12(vec2(c) * 1.37 + fract(uTime * 7.91) * 731.0) - 0.5;
-  v += uChurn * churn * nh;
+  // band-limited noise (≥ 3 cells): white per-cell noise would excite the grid-scale modes the stencil
+  // can't propagate, which read as a chain-mail shimmer instead of chop
+  float nsc = 1.0 / max(0.22, 3.0 * uDx);
+  vec2 seed = hash22(vec2(floor(uTime * 30.0), 7.0)) * 517.0;
+  float perStep = uDt * 60.0; // stochastic forcing is defined per 1/60 s, independent of the sub-step count
+  if (churn > 0.001) v += uChurn * churn * (vnoise(x * nsc + seed) - 0.5) * perStep;
   // wind: stochastic forcing, gusty patches moving with the wind
   float ws = length(uWind);
   if (ws > 0.01){
     float gust = vnoise(x * 0.18 - uWind * uTime * 0.18) * vnoise(x * 0.07 + 3.1 - uWind * uTime * 0.06);
-    float shelter = mix(uShelter, 1.0, smoothstep(8.5, 10.5, length(x)));
-    float n = hash12(vec2(c) + fract(uTime * 13.37) * 1000.0) - 0.5;
-    v += uWindForce * ws * ws * shelter * (0.25 + 2.5 * gust * gust) * n;
+    float shelter = mix(uShelter, 1.0, smoothstep(9.0, 11.0, length(x)));
+    float n = vnoise(x * nsc * 0.8 + seed.yx + 91.0) - 0.5;
+    v += uWindForce * 1.8 * ws * ws * shelter * (0.25 + 2.5 * gust * gust) * n * perStep;
   }
   float eta = C.x + uDt * v;
+  // selective hyper-diffusion: removes the 2Δx (checkerboard) mode that hard edges and the 13-point stencil can
+  // excite, while metre-scale rings are untouched (damping ∝ (kΔx)⁴)
+  eta -= 0.006 * clamp(bih, -0.5, 0.5);
   // edges absorb
   float k = bC.b; eta *= 1.0 - k * 0.2; v *= 1.0 - k * 0.2;
-  eta = clamp(eta, -0.08, 0.08);
+  eta = clamp(eta, -uMaxEta, uMaxEta);
   v = clamp(v, -3.0, 3.0);
   if (!(abs(eta) < 1.0)) { eta = 0.0; v = 0.0; }
   gl_FragColor = vec4(eta, v, 0.0, 0.0);
@@ -413,7 +421,8 @@ uniform float uDryEps;
 float etaAt(ivec2 c, out float ok){
   vec4 s = S(c);
   ok = Bd(c).a < 0.5 ? 1.0 : 0.0;
-  return s.r + (depthOf(s.r, bedAt(c)) > uDryEps ? texelFetch(tRip, cl(c), 0).r : 0.0);
+  float h = depthOf(s.r, bedAt(c));
+  return s.r + (h > uDryEps ? max(texelFetch(tRip, cl(c), 0).r, -0.7 * h) : 0.0);
 }
 void main(){
   ivec2 c = ivec2(gl_FragCoord.xy);

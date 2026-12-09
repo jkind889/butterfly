@@ -191,50 +191,6 @@ function heightCap(x: number, z: number) {
 
 type Rock = (typeof ROCKS)[number];
 
-/** tall fractured mass: a faceted column body broken by vertical joints and bedding planes, pieces slightly shifted */
-function cliff(k: Rock, rand: () => number, s: Soup) {
-  const top = Math.min(k.h, heightCap(k.x, k.z) + 0.6);
-  const c = new THREE.Vector3(k.x, top * 0.08, k.z);
-  let h = facetedEllipsoid(rand, c, k.r * 1.12, top - c.y, k.r * 0.95, 34, BASE, 0.0);
-  // angular broken head
-  for (let i = 0; i < 2; i++) {
-    const a = rand() * Math.PI * 2, tilt = 0.3 + rand() * 0.6;
-    tmpN.set(Math.cos(a) * Math.sin(tilt), Math.cos(tilt), Math.sin(a) * Math.sin(tilt));
-    h.clip(tmpN.clone(), tmpN.dot(new THREE.Vector3(k.x + Math.cos(a) * k.r * 0.4, top * (0.86 + rand() * 0.1), k.z + Math.sin(a) * k.r * 0.4)));
-  }
-  const cap = heightCap(k.x, k.z);
-  if (Number.isFinite(cap)) {
-    // under the canopy: slope the top down toward the rotunda so the rock tucks under the soffit
-    const toC = new THREE.Vector3(-k.x, 0, -k.z).normalize();
-    tmpN.set(toC.x * 0.35, 1, toC.z * 0.35).normalize();
-    h.clip(tmpN.clone(), tmpN.dot(new THREE.Vector3(k.x, cap, k.z)));
-  }
-  chamfer(h, rand, 10, k.r * 0.12, 0.1);
-  let parts = [h];
-  const nJ = 2 + Math.floor(rand() * 2);
-  for (let j = 0; j < nJ; j++) {
-    const a = rand() * Math.PI;
-    const n = new THREE.Vector3(Math.cos(a), (rand() - 0.5) * 0.15, Math.sin(a)).normalize();
-    parts = parts.flatMap((p) => (p.bounds().getSize(new THREE.Vector3()).length() > 1.6 ? split(p, rand, n, 0.05 + rand() * 0.05) : [p]));
-  }
-  const nB = 1 + Math.floor(top / 2.6);
-  for (let j = 0; j < nB; j++) {
-    const n = new THREE.Vector3((rand() - 0.5) * 0.3, 1, (rand() - 0.5) * 0.3).normalize();
-    parts = parts.flatMap((p) => (p.bounds().getSize(new THREE.Vector3()).y > 1.5 ? split(p, rand, n, 0.04) : [p]));
-  }
-  for (const p of parts) {
-    chamfer(p, rand, 4, k.r * 0.06, 0.1);
-    // nudge each block a few cm away from the mass centre: the joints open up
-    const bc = p.bounds().getCenter(new THREE.Vector3());
-    const d = new THREE.Vector3(bc.x - k.x, 0, bc.z - k.z);
-    if (d.lengthSq() > 1e-6) d.normalize().multiplyScalar(0.03 + rand() * 0.06);
-    d.y = bc.y > 0.5 ? -0.02 * rand() : 0;
-    for (const f of p.faces) for (const q of f) q.add(d);
-    tint(s, rand, 0.92);
-    p.emit(s);
-  }
-}
-
 function boulderMass(k: Rock, rand: () => number, s: Soup, style: 'shelf' | 'mass' | 'boulder') {
   const pieces: { c: THREE.Vector3; ax: number; ay: number; az: number; planes: number; upBias: number }[] = [];
   const cap = (x: number, z: number) => heightCap(x, z);
@@ -285,16 +241,310 @@ function boulderMass(k: Rock, rand: () => number, s: Soup, style: 'shelf' | 'mas
   });
 }
 
+// ------------------------------------------------------------------------------------------------------------------
+// Columnar-jointed basalt. A rock group (all ROCKS entries sharing a prefix) is a Voronoi tessellation of jittered
+// seed points: each cell is a convex prism (a column), shrunk a few cm so the joints read as dark cracks. Columns
+// get broken, tilted heads, bedding joints with small shifts (ledges), chipped edges, and the whole group is cut by
+// a few big cleavage planes that span many columns (the large flat faces of the reference). Heights follow the
+// entries' footprints (max of per-entry profiles), so the solids stay inside the circles obstacles() reports.
+// ------------------------------------------------------------------------------------------------------------------
+
+interface Style {
+  /** seed spacing (column width), metres */
+  spacing: number;
+  /** joint gap between columns */
+  gap: number;
+  /** column height jitter range (fraction of the profile height) */
+  jitter: [number, number];
+  /** bedding joint spacing range (metres) */
+  bed: [number, number];
+  /** max head tilt (radians) */
+  tilt: number;
+  /** vertex tint */
+  tint: number;
+  /** horizontal shear per metre of height (columns lean) */
+  lean: [number, number];
+  /** profile exponent: higher = flatter top, steeper sides */
+  flat: number;
+  /** number of group-wide cleavage cuts */
+  cleave: number;
+  chip: number;
+  /** chamfer cuts per block */
+  chipN: number;
+  /** how strongly column heads follow the slope of the mass (0 = flat tops) */
+  follow: number;
+}
+
+const STYLES: Record<string, Style> = {
+  cliff: { spacing: 0.78, gap: 0.05, jitter: [0.72, 1.06], bed: [1.0, 2.6], tilt: 0.55, tint: 0.95, lean: [0.05, -0.03], flat: 2.4, cleave: 10, chip: 0.16, chipN: 2, follow: 0.5 },
+  shelf: { spacing: 1.7, gap: 0.04, jitter: [0.62, 1.05], bed: [0.5, 1.0], tilt: 0.5, tint: 1.6, lean: [0.0, 0.0], flat: 2.2, cleave: 3, chip: 0.28, chipN: 7, follow: 0.9 },
+  'mass-left': { spacing: 0.66, gap: 0.035, jitter: [0.84, 1.03], bed: [0.9, 2.2], tilt: 0.45, tint: 0.85, lean: [-0.04, 0.02], flat: 1.5, cleave: 7, chip: 0.17, chipN: 2, follow: 1.0 },
+  'mass-back': { spacing: 0.85, gap: 0.05, jitter: [0.7, 1.05], bed: [0.8, 2.0], tilt: 0.4, tint: 0.9, lean: [0.03, 0.03], flat: 1.8, cleave: 4, chip: 0.17, chipN: 2, follow: 0.9 },
+};
+
+function groupOf(name: string) {
+  if (name.startsWith('cliff')) return 'cliff';
+  if (name.startsWith('shelf')) return 'shelf';
+  if (name.startsWith('mass-left')) return 'mass-left';
+  if (name.startsWith('mass-back')) return 'mass-back';
+  return 'boulder';
+}
+
+/** thinnest extent of a convex hull, measured along its own face normals */
+function thickness(h: Hull) {
+  let t = Infinity;
+  for (const f of h.faces) {
+    if (f.length < 3) continue;
+    const n = faceNormal(f);
+    if (!Number.isFinite(n.x)) continue;
+    let lo = Infinity, hi = -Infinity;
+    for (const g of h.faces) for (const p of g) { const v = n.dot(p); lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    t = Math.min(t, hi - lo);
+  }
+  return t;
+}
+
+/** remove the part of h above plane n·p = d; returns false when nothing is left */
+function cut(h: Hull, n: THREE.Vector3, d: number): boolean {
+  let lo = Infinity, hi = -Infinity;
+  for (const f of h.faces) for (const p of f) { const v = n.dot(p) - d; lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  if (lo >= -1e-4) return false;
+  if (hi <= 0) return true;
+  h.clip(n, d);
+  return true;
+}
+
+function profile(k: Rock, st: Style, x: number, z: number) {
+  const t = Math.hypot(x - k.x, z - k.z) / k.r;
+  if (t >= 1) return 0;
+  return k.h * Math.pow(1 - Math.pow(t, st.flat), 0.55);
+}
+
+/** convex Voronoi cell of seed i, clipped to a jittered disc of radius rMax, shrunk by gap/2 */
+function cell(seeds: THREE.Vector2[], i: number, near: number[], rMax: number, gap: number, rand: () => number): THREE.Vector2[] {
+  const c = seeds[i];
+  let poly: THREE.Vector2[] = [];
+  const n0 = 9;
+  const a0 = rand() * Math.PI * 2;
+  for (let k = 0; k < n0; k++) {
+    const a = a0 + (k / n0) * Math.PI * 2;
+    const r = rMax * (0.85 + rand() * 0.25);
+    poly.push(new THREE.Vector2(c.x + Math.cos(a) * r, c.y + Math.sin(a) * r));
+  }
+  for (const j of near) {
+    if (j === i) continue;
+    const o = seeds[j];
+    const nx = o.x - c.x, nz = o.y - c.y;
+    const l = Math.hypot(nx, nz);
+    if (l < 1e-6) continue;
+    const ux = nx / l, uz = nz / l;
+    const d = (c.x + o.x) / 2 * ux + (c.y + o.y) / 2 * uz - gap / 2; // keep u·p <= d
+    const next: THREE.Vector2[] = [];
+    for (let k = 0; k < poly.length; k++) {
+      const p = poly[k], q = poly[(k + 1) % poly.length];
+      const dp = p.x * ux + p.y * uz - d, dq = q.x * ux + q.y * uz - d;
+      if (dp <= 0) next.push(p);
+      if ((dp <= 0) !== (dq <= 0)) next.push(p.clone().lerp(q, dp / (dp - dq)));
+    }
+    poly = next;
+    if (poly.length < 3) return [];
+  }
+  return poly;
+}
+
+function basaltGroup(entries: Rock[], st: Style, seed: number, s: Soup) {
+  const rand = rng(seed);
+  // ---- seeds: jittered hex grid over the union of the entries' circles, thinned in patches (bigger blocks there)
+  let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+  for (const k of entries) { x0 = Math.min(x0, k.x - k.r); x1 = Math.max(x1, k.x + k.r); z0 = Math.min(z0, k.z - k.r); z1 = Math.max(z1, k.z + k.r); }
+  const sp = st.spacing;
+  const seeds: THREE.Vector2[] = [];
+  const heights: number[] = [];
+  const owner: Rock[] = [];
+  const thin = (x: number, z: number) => 0.5 + 0.5 * Math.sin(x * 1.3 + Math.sin(z * 0.9) * 2.0) * Math.cos(z * 1.1 - x * 0.4);
+  for (let row = 0, z = z0; z <= z1; row++, z += sp * 0.866) {
+    for (let x = x0 + (row % 2) * sp * 0.5; x <= x1; x += sp) {
+      const px = x + (rand() - 0.5) * sp * 0.8, pz = z + (rand() - 0.5) * sp * 0.8;
+      if (rand() < 0.35 * thin(px, pz)) continue;
+      let h = 0, who: Rock | null = null;
+      for (const k of entries) { const v = profile(k, st, px, pz); if (v > h) { h = v; who = k; } }
+      if (!who || h < 0.25) continue;
+      seeds.push(new THREE.Vector2(px, pz));
+      heights.push(h);
+      owner.push(who);
+    }
+  }
+  // ---- spatial hash for neighbours
+  const cellSz = sp * 1.6;
+  const grid = new Map<string, number[]>();
+  seeds.forEach((p, i) => { const k = `${Math.floor(p.x / cellSz)},${Math.floor(p.y / cellSz)}`; if (!grid.has(k)) grid.set(k, []); grid.get(k)!.push(i); });
+  const neighbours = (x: number, z: number) => {
+    const out: number[] = [];
+    const gx = Math.floor(x / cellSz), gz = Math.floor(z / cellSz);
+    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) { const l = grid.get(`${gx + a},${gz + b}`); if (l) out.push(...l); }
+    return out;
+  };
+  const tops = heights.map((h, i) => {
+    const c = seeds[i];
+    return Math.min(h * (st.jitter[0] + rand() * (st.jitter[1] - st.jitter[0])), heightCap(c.x, c.y) + 0.5);
+  });
+  // ---- near-vertical cleavage planes slicing the outer columns flush: big flat faces across several columns
+  const planes: { n: THREE.Vector3; d: number; y0: number; y1: number }[] = [];
+  for (let i = 0; i < st.cleave; i++) {
+    const a = rand() * Math.PI * 2;
+    const steep = (rand() - 0.35) * 0.18;
+    const n = new THREE.Vector3(Math.cos(a) * Math.cos(steep), Math.sin(steep), Math.sin(a) * Math.cos(steep)).normalize();
+    let sup = -Infinity, hAt = 0;
+    seeds.forEach((p, j) => { const v = n.x * p.x + n.z * p.y; if (v > sup) { sup = v; hAt = heights[j]; } });
+    const d = sup - sp * (0.15 + rand() * 1.1) + n.y * hAt * 0.5;
+    const y0 = rand() < 0.5 ? -9 : hAt * rand() * 0.6, y1 = rand() < 0.5 ? 99 : hAt * (0.4 + rand() * 0.6);
+    planes.push({ n, d, y0, y1 });
+  }
+  // ---- oblique shear fractures: split the columns they cross; the upper piece slumps a little down the plane
+  const slumps: { n: THREE.Vector3; d: number; move: THREE.Vector3 }[] = [];
+  const nSl = Math.round(st.cleave * 0.5);
+  for (let i = 0; i < nSl; i++) {
+    const k = entries[Math.floor(rand() * entries.length)];
+    const a = rand() * Math.PI * 2, t = 0.55 + rand() * 0.5;
+    const n = new THREE.Vector3(Math.cos(a) * Math.sin(t), Math.cos(t), Math.sin(a) * Math.sin(t));
+    const p0 = new THREE.Vector3(k.x, k.h * (0.25 + rand() * 0.55), k.z);
+    const down = new THREE.Vector3(0, -1, 0).addScaledVector(n, n.y).normalize(); // down the plane
+    slumps.push({ n, d: n.dot(p0), move: down.multiplyScalar(0.04 + rand() * 0.09) });
+  }
+  // ---- crevice occlusion baked into the vertex colour: a side face is dark where a neighbouring column stands
+  // in front of it and rises above that point; undersides of overhangs are dark too
+  const occl = (self: number, v: THREE.Vector3, n: THREE.Vector3) => {
+    let ao = 1;
+    if (n.y < -0.35) ao *= 0.5;
+    if (n.y > 0.6) return ao;
+    const hx = Math.hypot(n.x, n.z) || 1;
+    const qx = v.x + (n.x / hx) * sp * 0.5, qz = v.z + (n.z / hx) * sp * 0.5;
+    let best = -1, bd = sp * 0.6;
+    for (const j of neighbours(qx, qz)) {
+      if (j === self) continue;
+      const d = Math.hypot(seeds[j].x - qx, seeds[j].y - qz);
+      if (d < bd) { bd = d; best = j; }
+    }
+    if (best >= 0) {
+      const above = tops[best] - v.y;
+      ao *= 1 - 0.72 * Math.min(1, Math.max(0, above / 1.2 + 0.15));
+    }
+    return ao;
+  };
+  const emit = (self: number, h: Hull, k: number) => {
+    const r0 = k * (0.95 + rand() * 0.06), g0 = k, b0 = k * (1.0 + rand() * 0.1);
+    for (const f of h.faces) {
+      if (f.length < 3) continue;
+      const n = faceNormal(f);
+      if (!Number.isFinite(n.x) || n.lengthSq() < 0.5) continue;
+      const cols = f.map((v) => (self < 0 ? 1 : occl(self, v, n)));
+      for (let i = 1; i < f.length - 1; i++) {
+        for (const vi of [0, i, i + 1]) {
+          const v = f[vi], o = cols[vi];
+          s.pos.push(v.x, v.y, v.z);
+          s.nor.push(n.x, n.y, n.z);
+          s.col!.push(r0 * o, g0 * o, b0 * o);
+        }
+      }
+    }
+  };
+  const tmp = new THREE.Vector3();
+  seeds.forEach((c, i) => {
+    const poly = cell(seeds, i, neighbours(c.x, c.y), sp * 0.85, st.gap * (0.6 + rand() * 0.9), rand);
+    if (poly.length < 3) return;
+    const k = owner[i];
+    const top = tops[i];
+    const cap = heightCap(c.x, c.y);
+    if (top < 0.2) return;
+    const yMin = k.name.startsWith('boulder') ? Math.min(floorHeight(c.x, c.y), 0) - 0.15 : BASE;
+    const h = Hull.prism(poly, yMin, top);
+    // head: first plane follows the mass's own surface (slope of the height field, so heaps read as one sloping
+    // body, not stacked crates), then one or two randomly tilted breaks
+    {
+      const e = sp * 0.5;
+      const H = (x: number, z: number) => { let v = 0; for (const q of entries) v = Math.max(v, profile(q, st, x, z)); return v; };
+      const gx = (H(c.x + e, c.y) - H(c.x - e, c.y)) / (2 * e), gz = (H(c.x, c.y + e) - H(c.x, c.y - e)) / (2 * e);
+      const n = new THREE.Vector3(-gx * st.follow, 1, -gz * st.follow).normalize();
+      if (!cut(h, n, n.dot(new THREE.Vector3(c.x, top, c.y)))) return;
+    }
+    const nh = 1 + (rand() < 0.6 ? 1 : 0);
+    for (let j = 0; j < nh; j++) {
+      const a = rand() * Math.PI * 2, t = rand() * st.tilt;
+      tmp.set(Math.cos(a) * Math.sin(t), Math.cos(t), Math.sin(a) * Math.sin(t));
+      if (!cut(h, tmp.clone(), tmp.dot(new THREE.Vector3(c.x, top - rand() * sp * 0.4 * (j + 0.3), c.y)))) return;
+    }
+    // under the canopy: slope down toward the rotunda so nothing pokes through the soffit
+    if (Number.isFinite(cap)) {
+      const toC = new THREE.Vector3(-c.x, 0, -c.y).normalize();
+      tmp.set(toC.x * 0.35, 1, toC.z * 0.35).normalize();
+      if (!cut(h, tmp.clone(), tmp.dot(new THREE.Vector3(c.x, cap, c.y)))) return;
+    }
+    for (const pl of planes) if (top > pl.y0 && top < pl.y1 + 2 && !cut(h, pl.n, pl.d)) return;
+    // bedding joints → stacked blocks
+    let parts: { h: Hull; move: THREE.Vector3 }[] = [{ h, move: new THREE.Vector3() }];
+    const splitBy = (n: THREE.Vector3, d: number, gap: number, move: THREE.Vector3) => {
+      parts = parts.flatMap(({ h: p, move: m }) => {
+        const lo = cloneHull(p), hi = cloneHull(p);
+        const okLo = cut(lo, n, d - gap / 2);
+        const okHi = cut(hi, n.clone().negate(), -d - gap / 2);
+        const out: { h: Hull; move: THREE.Vector3 }[] = [];
+        if (okLo) out.push({ h: lo, move: m });
+        if (okHi) out.push({ h: hi, move: okLo ? m.clone().add(move) : m });
+        return out;
+      });
+    };
+    const b = h.bounds();
+    let y = b.min.y < -0.5 ? -0.3 - rand() * 0.4 : b.min.y;
+    for (;;) {
+      y += st.bed[0] + rand() * (st.bed[1] - st.bed[0]);
+      if (y > b.max.y - 0.3) break;
+      const n = new THREE.Vector3((rand() - 0.5) * 0.7, 1, (rand() - 0.5) * 0.7).normalize();
+      splitBy(n, n.dot(new THREE.Vector3(c.x, y, c.y)), 0.035, new THREE.Vector3((rand() - 0.5) * 0.06, 0, (rand() - 0.5) * 0.06));
+    }
+    for (const sl of slumps) splitBy(sl.n, sl.d, 0.03, sl.move);
+    for (const { h: p, move } of parts) {
+      if (thickness(p) < 0.12) continue; // slivers left by the cuts read as floating plates
+      chamfer(p, rand, st.chipN + Math.floor(rand() * 2), st.chip * (0.4 + rand()), 0.15);
+      if (thickness(p) < 0.1) continue;
+      // faces share vertex objects: move each vertex once
+      const verts = new Set<THREE.Vector3>();
+      for (const f of p.faces) for (const q of f) verts.add(q);
+      for (const q of verts) {
+        q.x += move.x + st.lean[0] * Math.max(0, q.y);
+        q.y += move.y;
+        q.z += move.z + st.lean[1] * Math.max(0, q.y);
+      }
+      emit(i, p, st.tint * (0.88 + 0.24 * rand()));
+    }
+  });
+  // ---- talus: loose fallen blocks around the foot
+  const nT = Math.round(entries.length * 3);
+  for (let i = 0; i < nT; i++) {
+    const k = entries[Math.floor(rand() * entries.length)];
+    const a = rand() * Math.PI * 2, d = k.r * (0.85 + rand() * 0.35);
+    const x = k.x + Math.cos(a) * d, z = k.z + Math.sin(a) * d;
+    const g = floorHeight(x, z);
+    const size = Math.min(sp, 0.9) * (0.35 + rand() * 0.5);
+    const h = Hull.prism(footprint(rand, x, z, size, size * (0.5 + rand() * 0.4), rand() * Math.PI, 5), g - 0.3, g + size * (0.4 + rand() * 0.6));
+    chamfer(h, rand, 6, size * 0.25, 0.4);
+    emit(-1, h, st.tint * 0.9);
+  }
+}
+
 export function buildRocks(): Geo {
   const s = new Soup();
   s.color(1, 1, 1);
-  ROCKS.forEach((k, i) => {
-    const rand = rng(1000 + i * 97);
-    if (k.name.startsWith('cliff')) cliff(k, rand, s);
-    else if (k.name.startsWith('shelf')) boulderMass(k, rand, s, 'shelf');
-    else if (k.name.startsWith('boulder')) boulderMass(k, rand, s, 'boulder');
-    else boulderMass(k, rand, s, 'mass');
+  const groups = new Map<string, Rock[]>();
+  ROCKS.forEach((k) => {
+    const g = groupOf(k.name);
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g)!.push(k);
   });
+  let seed = 4000;
+  for (const [g, list] of groups) {
+    if (g === 'boulder') list.forEach((k, i) => boulderMass(k, rng(1000 + i * 97), s, 'boulder'));
+    else basaltGroup(list, STYLES[g], seed++, s);
+  }
   return s.build();
 }
 

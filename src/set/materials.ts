@@ -44,7 +44,7 @@ vec3 setBump(vec3 surfPos, vec3 surfNorm, float h, float scale){
 float setRidge(float v, float w){ return 1.0 - smoothstep(0.0, w, abs(v - 0.5)); }
 `;
 
-/** plaster / stone: mottling, vertical rain streaks, tide line, a few hairline cracks */
+/** plaster / stone: mottling, vertical rain streaks, tide line, grime runs below the ledges, niche occlusion */
 const FRAG_PLASTER_COLOR = /* glsl */ `
 {
   vec3 p = vSetPos;
@@ -58,16 +58,19 @@ const FRAG_PLASTER_COLOR = /* glsl */ `
   float tideTop = ${WATER_LEVEL.toFixed(3)} + 0.42 + 0.22 * (vnoise(tq * 0.7) * 0.65 + vnoise(tq * 1.9) * 0.35);
   float tide = (1.0 - smoothstep(tideTop - 0.08, tideTop, p.y)) * vert;
   float saltLine = setRidge(clamp((p.y - tideTop) * 6.0 + 0.5, 0.0, 1.0), 0.18) * vert;
-  // hairline cracks: thin ridges of a warped noise, only in a few patches
-  vec3 cq = p * vec3(0.9, 0.55, 0.9);
-  float cn = vnoise3(cq + vnoise3(p * 1.7) * 0.6) * 0.62 + vnoise3(cq * 2.3 + 3.1) * 0.38;
-  float crack = setRidge(cn, 0.012) * smoothstep(0.62, 0.78, vnoise3(p * 0.33 + 4.0)) * vert;
+  // age: grime washed down from each ledge (cornices, sills, canopy) in narrow vertical runs that fade downward
+  float runs = smoothstep(0.55, 0.9, vnoise3(vec3(p.x * 3.0, p.y * 0.25, p.z * 3.0)) * 0.8 + vnoise3(vec3(p.x * 8.0, p.y * 0.5, p.z * 8.0)) * 0.2);
+  float dl1 = ${ROTUNDA.cornice1.y0.toFixed(3)} - p.y, dl2 = ${ROTUNDA.cornice2.y0.toFixed(3)} - p.y;
+  float drip = 0.0;
+  drip = max(drip, step(0.0, dl1) * exp(-dl1 / 0.9));
+  drip = max(drip, step(0.0, dl2) * exp(-dl2 / 0.6));
+  drip *= runs * vert;
   vec3 c = diffuseColor.rgb;
   c *= 1.0 + uSetMott * (0.11 * mott + 0.035 * fine);
   c *= 1.0 - uSetMott * (0.16 * max(streak, 0.0) * (0.35 + 0.65 * lowMask) * vert);
   c = mix(c, c * vec3(0.72, 0.74, 0.80), tide * 0.55 * uSetMott);
   c += saltLine * 0.05 * uSetMott;
-  c *= 1.0 - crack * 0.45 * uSetMott;
+  c *= 1.0 - drip * 0.09 * uSetMott;
   diffuseColor.rgb = c;
   setRough = 0.06 * mott + 0.12 * tide;
   // cheap ambient occlusion on vertical faces: floor contact and the zones tucked under each overhang
@@ -79,6 +82,21 @@ const FRAG_PLASTER_COLOR = /* glsl */ `
   occ += inRot * 0.32 * exp(-abs(${ROTUNDA.cornice2.y0.toFixed(3)} - p.y) / 0.35) * step(p.y, ${ROTUNDA.cornice2.y0.toFixed(3)});
   occ += 0.3 * exp(-max(soffit - p.y, 0.0) / 0.45) * step(p.y, soffit) * step(${CANOPY.innerR.toFixed(2)} - 0.6, r);
   setAO = 1.0 - clamp(occ, 0.0, 0.6) * vert;
+  // back of the blind-arcade niches: a little darker and more occluded than the face
+  float nicheR = ${(ROTUNDA.lower.r + 0.4).toFixed(3)};
+  float niche = (1.0 - smoothstep(0.02, 0.05, abs(r - nicheR))) * step(0.8, dot(vSetNrm.xz, -p.xz / max(r, 1e-3))) * step(p.y, 2.7);
+  diffuseColor.rgb *= 1.0 - 0.1 * niche;
+  setAO *= 1.0 - 0.28 * niche;
+  // the canopy soffit: a 4 m deep overhang only sees a sliver of bright floor and sky → a broad dark band from below
+  float down = smoothstep(0.3, 0.9, -vSetNrm.y);
+  float underCanopy = step(${(CANOPY.soffitIn - 0.15).toFixed(3)}, p.y) * step(${(CANOPY.innerR - 0.05).toFixed(2)}, r);
+  float deep = smoothstep(${CANOPY.outerR.toFixed(2)} + 0.1, ${CANOPY.outerR.toFixed(2)} - 1.6, r);
+  setAO *= 1.0 - down * underCanopy * (0.3 + 0.32 * deep);
+  // shadowed recess between the fascia and the second disc of the stepped top
+  float recess = step(${(CANOPY.y1 - 0.02).toFixed(3)}, p.y) * step(p.y, ${(CANOPY.crown.y0 + 0.02).toFixed(3)})
+    * step(r, ${(CANOPY.crown.outerR + 0.02).toFixed(3)}) * step(${(CANOPY.outerR - CANOPY.crown.lip - 0.05).toFixed(3)}, r) * (1.0 - step(0.5, vSetNrm.y));
+  diffuseColor.rgb *= 1.0 - 0.45 * recess;
+  setAO *= 1.0 - 0.5 * recess;
 }
 `;
 const FRAG_PLASTER_BUMP = /* glsl */ `
@@ -127,45 +145,108 @@ const FRAG_FLOOR_COLOR = /* glsl */ `
 }
 `;
 
-/** basalt: per-chunk tint (vertex colour), faint strata, fine grain, lighter weathered crust on upward faces */
+/** basalt: near-black blue-teal, wet. Per-block tint (vertex colour); multi-scale fracture network (cellular
+ *  noise: open joints at ~0.4 m, hairline cracks at ~0.12 m, vertically stretched so the grain runs up the columns);
+ *  salt/sky-lit crust on up-facing ledges; dark glossy band at the waterline. */
+const ROCK_COMMON = /* glsl */ `
+vec2 setCell(vec3 p){
+  vec3 i = floor(p), f = fract(p);
+  float f1 = 8.0, f2 = 8.0;
+  for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++){
+    vec3 g = vec3(float(x), float(y), float(z));
+    vec3 o = vec3(hash13(i + g), hash13(i + g + 17.31), hash13(i + g + 41.7));
+    vec3 d = g + o - f;
+    float l = dot(d, d);
+    if (l < f1){ f2 = f1; f1 = l; } else if (l < f2) f2 = l;
+  }
+  return sqrt(vec2(f1, f2));
+}
+// 0 on a crack, 1 away from it; w = crack half-width in cell units. Only a sparse, irregular subset of the cell
+// edges is open (a slow mask), and the width wanders, so it reads as fracture rather than a crackle glaze.
+float setCrack(vec3 p, float w, float density){
+  vec2 c = setCell(p);
+  float open = smoothstep(1.0 - density, 1.0 - density + 0.2, vnoise3(p * 0.37 + 9.1));
+  float ww = w * (0.35 + 0.9 * vnoise3(p * 1.7));
+  return 1.0 - open * (1.0 - smoothstep(0.0, ww, c.y - c.x));
+}
+`;
 const FRAG_ROCK_COLOR = /* glsl */ `
+// shared with the bump stage (normal_fragment_maps runs after color_fragment)
+vec3 rkP = vSetPos;
+float rkPix = length(fwidth(rkP));
+float rkJ = 1.0, rkHr = 1.0;
+float rkGrain = vnoise3(rkP * vec3(9.0, 1.6, 9.0) + vnoise3(rkP * 3.0)) * 0.7 + vnoise3(rkP * 23.0 + 5.0) * 0.3;
+float rkPatchy = vnoise3(rkP * 0.55) * 0.62 + vnoise3(rkP * 1.2 + 7.3) * 0.38;
 {
-  vec3 p = vSetPos;
-  // bedding: thin bands along a gently tilted axis, warped a little
-  float bedC = dot(p, normalize(vec3(0.12, 1.0, 0.07))) * 1.1 + fbm3(p * 0.3) * 1.8;
-  float strata = smoothstep(0.35, 0.65, fract(bedC)) * smoothstep(1.0, 0.75, fract(bedC));
-  float grain = vnoise3(p * 23.0);
-  float patchy = fbm3(p * 0.7);
+  // fracture network, only where it can be resolved (the cellular search is the expensive part)
+  vec3 wq = rkP + vec3((rkPatchy - 0.5) * 0.7);
+  if (rkPix < 0.04) rkJ = mix(setCrack(wq * vec3(1.6, 0.55, 1.6), 0.06, 0.45), 1.0, smoothstep(0.012, 0.04, rkPix));
+  if (rkPix < 0.014) rkHr = mix(setCrack(wq * vec3(5.0, 1.8, 5.0) + 3.7, 0.045, 0.55), 1.0, smoothstep(0.004, 0.014, rkPix));
+}
+{
+  vec3 p = rkP;
+  float up = smoothstep(0.25, 0.85, vSetNrm.y);
+  float vert = 1.0 - abs(vSetNrm.y);
   vec3 c = diffuseColor.rgb;
-  c *= 0.9 + 0.12 * strata;
-  c *= 0.86 + 0.28 * patchy;
-  c *= 0.92 + 0.16 * grain;
-  float up = smoothstep(0.3, 0.9, vSetNrm.y);
-  c = mix(c, c * vec3(1.2, 1.3, 1.45), up * 0.55);
-  // dark wet foot just above the water
-  float foot = 1.0 - smoothstep(${WATER_LEVEL.toFixed(3)}, ${(WATER_LEVEL + 0.5).toFixed(3)}, p.y + 0.12 * patchy);
-  c = mix(c, c * vec3(0.5, 0.56, 0.58), foot * 0.8);
+  c *= 0.78 + 0.44 * rkPatchy;
+  c *= 0.86 + 0.24 * rkGrain;
+  c *= mix(0.8, 1.0, rkJ);
+  // cool crust on ledges and heads, stronger on the paler shelf blocks
+  c = mix(c, c * vec3(1.3, 1.45, 1.55) + vec3(0.008, 0.012, 0.015), up * (0.35 + 0.4 * rkPatchy) * rkJ);
+  c *= 1.0 - 0.3 * vert * (1.0 - rkPatchy);
+  // dark wet band just above the water, ragged top; everything below is soaked
+  float tq = vnoise(p.xz * 1.3) * 0.6 + vnoise(p.xz * 4.1) * 0.4;
+  float wetTop = ${WATER_LEVEL.toFixed(3)} + 0.4 + 0.45 * tq;
+  float foot = 1.0 - smoothstep(wetTop - 0.18, wetTop, p.y);
+  c = mix(c, c * vec3(0.3, 0.38, 0.42), foot * 0.92);
   diffuseColor.rgb = c;
-  setRough = -0.12 * up - 0.3 * foot + 0.08 * (patchy - 0.5);
+  // wet sheen: glossier on the heads (they catch the sky), glossiest at the waterline, matte in the cracks
+  setRough = 0.14 * vert - 0.24 * up - 0.4 * foot + 0.1 * (rkPatchy - 0.5) + 0.35 * (1.0 - rkJ);
+  // crevice occlusion baked into the vertex colour (rocks.ts) also kills the sky reflection deep in the joints
+  float vAo = smoothstep(0.12, 0.75, dot(vColor.rgb, vec3(0.3333)));
+  setAO = mix(0.35, 1.0, rkJ) * mix(0.8, 1.0, rkHr) * mix(0.25, 1.0, vAo);
 }
 `;
 const FRAG_ROCK_BUMP = /* glsl */ `
 {
-  vec3 p = vSetPos;
-  float bedC = dot(p, normalize(vec3(0.12, 1.0, 0.07))) * 1.1 + fbm3(p * 0.3) * 1.8;
-  // occasional thin bedding grooves (only where a slow mask allows), plus grain and pitting
-  float groove = smoothstep(0.0, 0.05, abs(fract(bedC) - 0.5) - 0.44) * smoothstep(0.45, 0.7, vnoise3(p * 0.5 + 3.0));
-  float h = vnoise3(p * 9.0) * 0.35 + vnoise3(p * 26.0) * 0.15 + groove * 0.2 + fbm3(p * 2.6) * 0.25;
-  normal = setBump(-vViewPosition, normal, h, 0.045);
+  float h = rkJ * 0.3 + rkHr * 0.1 + rkGrain * 0.1 + (vnoise3(rkP * 3.0) * 0.6 + vnoise3(rkP * 6.3 + 2.0) * 0.4) * 0.28;
+  normal = setBump(-vViewPosition, normal, h, 0.05);
 }
 `;
 
-type Kind = 'plaster' | 'floor' | 'rock' | 'plain';
+/** gold leaf / brass: the env map is sky-only, so add the surroundings a reveal actually mirrors (pale stage and
+ *  water below, sunlit lilac walls around the horizon) and a soft vertical brushed streak across its width */
+const FRAG_GOLD_ENV = /* glsl */ `
+#if defined( RE_IndirectSpecular )
+{
+  vec3 Rw = normalize((vec4(reflect(-geometryViewDir, geometryNormal), 0.0) * viewMatrix).xyz);
+  float ry = Rw.y;
+  vec3 wallC = uSetSun * vec3(0.48, 0.43, 0.75) * 0.42 + uSetAmb * 0.45;
+  vec3 floorC = uSetSun * vec3(0.8, 0.77, 0.86) * 0.36 + uSetAmb * 0.6;
+  float floorM = 1.0 - smoothstep(-0.16, 0.0, ry);
+  float wallM = smoothstep(-0.12, 0.04, ry) * (1.0 - smoothstep(0.4, 0.75, ry));
+  // break the wall band up a little (bays, openings, sky through the arches)
+  float az = atan(Rw.x, Rw.z);
+  wallM *= 0.75 + 0.25 * smoothstep(0.3, 0.7, vnoise(vec2(az * 5.0, ry * 3.0)));
+  vec3 env = radiance;
+  env = mix(env, floorC, floorM * 0.75);
+  env = mix(env, wallC, wallM * 0.85);
+  // brushed: streaks run along the reveal (vertical / along the arch), varying across its width
+  float rr = length(vSetPos.xz);
+  float across = rr * 17.0 + vSetPos.y * 0.05;
+  float streak = 0.88 + 0.26 * pow(vnoise(vec2(across, vSetPos.y * 0.35)), 2.0) + 0.1 * (vnoise(vec2(rr * 75.0, vSetPos.y * 0.9)) - 0.5);
+  radiance = env * streak;
+}
+#endif
+`;
 
-function patch(m: THREE.MeshStandardMaterial, kind: Kind, mott = 1) {
+type Kind = 'plaster' | 'floor' | 'rock' | 'plain' | 'gold';
+
+function patch(m: THREE.MeshStandardMaterial, kind: Kind, mott = 1, ctx?: Ctx) {
   const uSetMott = { value: mott };
   m.onBeforeCompile = (shader) => {
     shader.uniforms.uSetMott = uSetMott;
+    if (ctx) { shader.uniforms.uSetSun = ctx.u.sunColor; shader.uniforms.uSetAmb = ctx.u.ambientGround; }
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>\n${VERT_PARS}`)
       .replace('#include <project_vertex>', `#include <project_vertex>\n${VERT_MAIN}`);
@@ -174,12 +255,14 @@ function patch(m: THREE.MeshStandardMaterial, kind: Kind, mott = 1) {
     if (kind === 'plaster') { color = FRAG_PLASTER_COLOR; bump = FRAG_PLASTER_BUMP; }
     if (kind === 'floor') color = FRAG_FLOOR_COLOR;
     if (kind === 'rock') { color = FRAG_ROCK_COLOR; bump = FRAG_ROCK_BUMP; }
+    const extra = kind === 'rock' ? ROCK_COMMON : '';
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', `#include <common>\nuniform float uSetMott;\n${FRAG_COMMON}`)
+      .replace('#include <common>', `#include <common>\nuniform float uSetMott;\nuniform vec3 uSetSun;\nuniform vec3 uSetAmb;\n${FRAG_COMMON}\n${extra}`)
       .replace('#include <color_fragment>', `#include <color_fragment>\nfloat setRough = 0.0;\nfloat setAO = 1.0;\n${color}`)
       .replace('#include <aomap_fragment>', `#include <aomap_fragment>\nreflectedLight.indirectDiffuse *= setAO;\nreflectedLight.indirectSpecular *= mix(1.0, setAO, 0.7);`)
       .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>\nroughnessFactor = clamp(roughnessFactor + setRough, 0.04, 1.0);`)
-      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>\n${bump}`);
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>\n${bump}`)
+      .replace('#include <lights_fragment_maps>', `#include <lights_fragment_maps>\n${kind === 'gold' ? FRAG_GOLD_ENV : ''}`);
   };
   m.customProgramCacheKey = () => `set-${kind}`;
 }
@@ -202,11 +285,11 @@ export function createMaterials(ctx: Ctx): SetMaterials {
   patch(pale, 'plaster', 0.6);
   const trim = new THREE.MeshStandardMaterial({ color: srgb(0xf3f1f8), roughness: 0.5, metalness: 0 });
   patch(trim, 'plain');
-  const gold = new THREE.MeshStandardMaterial({ color: srgb(0xe8b65e), roughness: 0.3, metalness: 1.0, envMapIntensity: 1.0 });
-  patch(gold, 'plain');
+  const gold = new THREE.MeshStandardMaterial({ color: srgb(0xeadbbd), roughness: 0.17, metalness: 1.0, envMapIntensity: 1.0 });
+  patch(gold, 'gold', 1, ctx);
   const floor = new THREE.MeshStandardMaterial({ color: srgb(0xe4e0ee), roughness: 0.2, metalness: 0 });
   patch(floor, 'floor');
-  const rock = new THREE.MeshStandardMaterial({ color: srgb(0x262c37), roughness: 0.78, metalness: 0, vertexColors: true });
+  const rock = new THREE.MeshStandardMaterial({ color: srgb(0x31505a), roughness: 0.5, metalness: 0, vertexColors: true });
   patch(rock, 'rock');
   for (const m of [plaster, pale, trim, gold, rock]) enhanceMaterial(m, ctx);
   enhanceMaterial(floor, ctx, { waterBounce: false, wetness: false });

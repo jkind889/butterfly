@@ -3,7 +3,7 @@ import { FLOOR_GLSL, FULLSCREEN_VERT, NOISE_GLSL, WATER_GLSL } from '../core/gls
 import { FullscreenPass } from '../core/pipeline';
 import type { Ctx } from '../core/types';
 import { SPLASH } from './config';
-import { obstaclesGlsl } from './obstacles';
+import { obstaclesGlsl, perimeterSamples } from './obstacles';
 
 /** Particle kinds (vel.w = kind + radius·10). */
 export const K_SHEET = 0;
@@ -12,7 +12,7 @@ export const K_MIST = 2;
 export const K_FILM = 3;
 
 /** Emitter types understood by the update shader. */
-export const EM = { FAN_SHEET: 1, FAN_DROPS: 2, CROWN_SHEET: 3, CROWN_JET: 4, SPRAY: 5, SWEEP: 6, MIST: 7 } as const;
+export const EM = { FAN_SHEET: 1, FAN_DROPS: 2, CROWN_SHEET: 3, CROWN_JET: 4, SPRAY: 5, SWEEP: 6, MIST: 7, SIDE: 8, ROOSTER: 9, RAKE: 10 } as const;
 export type EmitterType = (typeof EM)[keyof typeof EM];
 
 export interface Emitter {
@@ -61,6 +61,15 @@ export class ParticleSim {
   private cursor = 0;
   /** scene time until which something may still be airborne */
   activeUntil = -1;
+  /** particles in the emission ring, and the reserved obstacle-spray slots after it */
+  readonly ring: number;
+  readonly obsSlots: number;
+  private obsN: number;
+  private obsTex: THREE.DataTexture;
+  private obsPts: Float32Array;
+  private agitatedUntil = -1;
+  private agitX = 1e9;
+  private agitZ = 1e9;
   /** rough live-particle estimate (sum of recent emissions not yet expired) */
   private recent: Array<{ n: number; until: number }> = [];
   /** conservative world-space boxes of recent emissions (for scissoring the screen-space passes) */
@@ -70,6 +79,14 @@ export class ParticleSim {
   constructor(private ctx: Ctx) {
     this.side = ctx.quality.particleSide;
     this.count = this.side * this.side;
+    // the last rows are reserved for spray the water throws up against solids by itself (not part of the ring)
+    this.obsSlots = this.side * Math.max(2, Math.round(this.side * SPLASH.obstacle.slotRows));
+    this.ring = this.count - this.obsSlots;
+    const samples = perimeterSamples(SPLASH.obstacle.step);
+    this.obsN = Math.min(4096, samples.length / 4);
+    this.obsTex = new THREE.DataTexture(samples.slice(0, this.obsN * 4), this.obsN, 1, THREE.RGBAFormat, THREE.FloatType);
+    this.obsTex.needsUpdate = true;
+    this.obsPts = samples;
     const gl = ctx.renderer.getContext() as WebGL2RenderingContext;
     const full = !!gl.getExtension('EXT_color_buffer_float');
     const make = () => {
@@ -100,13 +117,14 @@ export class ParticleSim {
       depthWrite: false,
     });
 
-    const k = SPLASH.kick, c = SPLASH.crown;
+    const k = SPLASH.kick, c = SPLASH.crown, O = SPLASH.obstacle;
     this.updateMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       defines: { MAX_EM },
       uniforms: {
         tPos: { value: null }, tVel: { value: null }, tAux: { value: null },
-        uDt: { value: 0 }, uTime: ctx.u.time, uSide: { value: this.side }, uCount: { value: this.count },
+        uDt: { value: 0 }, uTime: ctx.u.time, uSide: { value: this.side }, uCount: { value: this.count - this.obsSlots },
+        tObs: { value: this.obsTex }, uObsN: { value: this.obsN }, uObsOn: { value: 0 },
         uEm: { value: this.emUniform }, uEmCount: { value: 0 },
         uWind: ctx.u.wind,
         uWaterState: ctx.u.waterState, uWaterBounds: ctx.u.waterBounds,
@@ -117,7 +135,8 @@ export class ParticleSim {
         layout(location = 0) out vec4 oPos; layout(location = 1) out vec4 oVel;
         layout(location = 2) out vec4 oAux; layout(location = 3) out vec4 oLand;
         uniform sampler2D tPos, tVel, tAux;
-        uniform float uDt, uTime, uSide, uCount;
+        uniform float uDt, uTime, uSide, uCount, uObsN, uObsOn;
+        uniform sampler2D tObs;
         uniform vec4 uEm[MAX_EM * 4];
         uniform int uEmCount;
         uniform vec3 uWind;
@@ -138,101 +157,161 @@ export class ParticleSim {
         }
         vec2 rot2(vec2 d, float a){ float c = cos(a), s = sin(a); return vec2(c * d.x - s * d.y, s * d.x + c * d.y); }
 
-        void spawn(int e, float i, float n, out vec3 p, out vec3 v, out float kind, out float rad, out float brk, out float memb){
+        // ballistic pre-advance by tau seconds: spreads one frame's emission along its paths, so a kick emitted over
+        // several frames reads as continuous streams rather than stacked pulses
+        void preAdvance(inout vec3 p, inout vec3 v, float tau){ p += v * tau; p.y -= 0.5 * G * tau * tau; v.y -= G * tau; }
+        float beadRad(float k){ float r = rnd(k); return 0.0018 + 0.0062 * r * r * r + 0.0025 * rnd(k + 1.); }
+
+        void spawn(int e, float i, float n, out vec3 p, out vec3 v, out float kind, out float rad, out float brk, out float memb, out float age0){
           vec4 E0 = uEm[e * 4], E1 = uEm[e * 4 + 1], E2 = uEm[e * 4 + 2], E3 = uEm[e * 4 + 3];
           gI = i; gSeed = E0.w;
-          float type = E0.z;
+          int type = int(E0.z + 0.5);
           vec3 o = E1.xyz; float width = E1.w;
           vec2 d = normalize(E2.xy + 1e-5); vec2 l = vec2(-d.y, d.x);
           float speed = E2.z, power = E2.w;
           // low-discrepancy (R2) coordinates across the emitter: an even, coherent sheet rather than noise
           float u = fract(gSeed + i * 0.7548776662), w = fract(gSeed * 1.618 + i * 0.5698402910);
-          kind = K_DROP; rad = 0.01; brk = 1.0; memb = 0.;
+          kind = K_DROP; rad = 0.01; brk = 1.0; memb = 0.; age0 = 0.;
           p = o; v = vec3(0.);
+          // kick phases: E3 = (phase 0..1 through the stroke, pre-advance gap s, membrane stretch rate, spread scale)
+          float ph = E3.x, gap = E3.y;
 
-          if (type < 1.5) { // FAN_SHEET — the thrown sheet of a kick
-            float uL = u * 2. - 1.;
-            float rim = smoothstep(0.72, 1.0, w);
-            float fing = pow(max(0., sin((u * ${k.fingers.toFixed(1)} + gSeed * 3.) * PI)), 3.);
-            // the sheet is a fan: narrow where it leaves the foot, wide at the rim; ragged side edges
-            float side = smoothstep(0.7, 1.0, abs(uL));
-            float spd = speed * (0.5 + 0.5 * pow(w, 0.75));          // tail slow, leading rim fast → it stretches
-            spd *= 1. + rim * (0.06 + 0.24 * fing);                   // fingers shoot ahead of the rim
-            spd *= 1. - 0.25 * uL * uL - 0.12 * side * vnoise(vec2(w * 9. + gSeed * 7., 3.));
-            float phi = uL * ${k.spread.toFixed(3)} * (0.55 + 0.6 * w);
-            float th = mix(${k.elevCentre.toFixed(3)}, ${k.elevEdge.toFixed(3)}, uL * uL) + 0.16 * (w - 0.6);
-            // undulation: a smooth low-frequency perturbation of the velocity field → a curved, wavy membrane
-            vec2 nq = vec2(u * 2.3 + gSeed * 11., w * 1.7 + gSeed * 5.);
+          if (type == ${EM.FAN_SHEET}) {
+            // the thrown sheet is ONE surface parameterised by (lateral position uL, emission phase sp): this
+            // sub-emission covers phases (s − ds, s]; water released earlier is pre-advanced by its head start, so
+            // consecutive sub-emissions join into a continuous film. Early water: low, fast, long; late: steep, slow.
+            float ds = gap / ${k.duration.toFixed(4)};
+            float sp = clamp(ph - w * ds, 0., 1.);
+            float ks = E3.w;                                   // per-kick seed: noise is continuous across sub-emissions
+            float uL = (u * 2. - 1.) * (1. + 0.3 * (vnoise(vec2(sp * 7. + ks * 5., u > 0.5 ? 3. : 9.)) - .5)); // ragged side edges
+            vec2 nq = vec2(uL * 1.6 + ks * 13., sp * 2.2 + ks * 7.);
             vec3 wav = vec3(vnoise(nq), vnoise(nq + 17.3), vnoise(nq + 41.7)) - .5;
-            vec2 hd = rot2(d, phi + wav.x * 0.22);
-            th += wav.y * 0.3;
-            v = spd * (1. + wav.z * 0.18) * vec3(hd.x * cos(th), sin(th), hd.y * cos(th));
-            v += (vec3(rnd(1.), rnd(2.), rnd(3.)) - .5) * spd * 0.006;
-            p = vec3(o.x + d.x * (w * 0.45 - 0.2) + l.x * uL * width * 0.5, o.y + 0.03 + 0.1 * w, o.z + d.y * (w * 0.45 - 0.2) + l.y * uL * width * 0.5);
-            p += (vec3(rnd(4.), rnd(5.), rnd(6.)) - .5) * 0.008;
-            kind = K_SHEET;
-            rad = ${k.sheetRadius.toFixed(4)} * (0.8 + 0.4 * rnd(7.)) * (1. + 0.3 * rim);
-            // tearing: break-up time is a smooth noise over the sheet so holes open in patches, rim and sides first
-            brk = 0.22 + 0.6 * vnoise(vec2(u * 7. + gSeed * 31., w * 6.)) + 0.3 * (1. - w) - 0.12 * rim - 0.15 * side;
-            // membrane: neighbours in (u,w) drift apart at ~ speed·sqrt(velocity-space area / n)
-            memb = speed * sqrt(0.45 / n);
-          } else if (type < 2.5) { // FAN_DROPS — beads shed from the sheet's edges and underside, same flow field
-            float uL = u * 2. - 1.;
-            float edge = rnd(11.);
-            uL = edge < 0.5 ? sign(uL) * mix(0.75, 1.15, abs(uL)) : uL;   // half of them along the side edges
-            float spd = speed * (0.4 + 0.6 * pow(w, 0.75)) * (0.85 + 0.25 * rnd(1.));
-            float phi = uL * ${k.spread.toFixed(3)} + (rnd(2.) - .5) * 0.12;
-            float th = mix(${k.elevCentre.toFixed(3)}, ${k.elevEdge.toFixed(3)}, min(uL * uL, 1.)) + (rnd(3.) - .5) * 0.22 - 0.08;
+            float edge = max(smoothstep(0.7, 1.0, abs(uL)), 1. - smoothstep(0.0, 0.25, sp));
+            float fing = pow(max(0., sin((uL * ${k.fingers.toFixed(1)} * 0.5 + ks * 3.) * PI)), 4.) * edge;
+            float spd = speed * mix(1.0, 0.7, sp) * (1. - 0.14 * uL * uL) * (1. + 0.07 * wav.z) * (1. + 0.3 * fing);
+            float phi = uL * ${k.spread.toFixed(3)} * (0.85 + 0.3 * sp) + wav.x * 0.12;
+            float th = mix(${k.elevLow.toFixed(3)}, ${k.elevHigh.toFixed(3)}, sp) - 0.1 * uL * uL + wav.y * 0.12 - 0.1 * fing;
             vec2 hd = rot2(d, phi);
             v = spd * vec3(hd.x * cos(th), sin(th), hd.y * cos(th));
-            p = vec3(o.x + l.x * uL * width * 0.5, o.y + 0.05, o.z + l.y * uL * width * 0.5) + rndSphere(4.) * 0.06;
-            rad = mix(0.006, 0.016, pow(rnd(8.), 2.));
-            brk = 0.4 + rnd(9.);
-          } else if (type < 3.5) { // CROWN_SHEET — the ring wall of a stomp
+            v += (vec3(rnd(1.), rnd(2.), rnd(3.)) - .5) * spd * 0.004;
+            float back = w * ds * ${k.strokeTravel.toFixed(3)};    // where the foot was when this water left
+            p = o - vec3(d.x, 0., d.y) * back + vec3(l.x, 0., l.y) * uL * width * 0.5 + vec3(0., 0.03, 0.);
+            kind = K_SHEET;
+            rad = ${k.sheetRadius.toFixed(4)} * (0.85 + 0.3 * rnd(7.));
+            // tearing: holes open in patches (smooth noise over the surface), edges and leading rim first
+            brk = 0.2 + 0.45 * vnoise(vec2(uL * 4. + ks * 31., sp * 5. + ks)) + 0.2 * sp - 0.16 * edge;
+            memb = E3.z;
+            age0 = w * gap;
+            preAdvance(p, v, age0);
+          } else if (type == ${EM.FAN_DROPS}) { // beads shot off the leading rim: fastest, lowest, fly furthest
+            float uL = u * 2. - 1.;
+            float spd = speed * (0.98 + 0.2 * pow(rnd(1.), 0.6)) * (1. - 0.1 * uL * uL);
+            float phi = uL * ${k.spread.toFixed(3)} * 0.8 + (rnd(2.) - .5) * 0.1;
+            float th = mix(${k.elevLow.toFixed(3)}, ${k.elevHigh.toFixed(3)}, ph) - 0.06 + (rnd(3.) - .5) * 0.2;
+            vec2 hd = rot2(d, phi);
+            v = spd * vec3(hd.x * cos(th), sin(th), hd.y * cos(th));
+            p = o + vec3(d.x, 0., d.y) * 0.1 + vec3(l.x, 0., l.y) * uL * width * 0.5 + rndSphere(4.) * 0.05 + vec3(0., 0.05, 0.);
+            rad = beadRad(8.) * 1.35;
+            brk = 0.5 + rnd(10.);
+            age0 = rnd(9.) * gap;
+            preAdvance(p, v, age0);
+          } else if (type == ${EM.SIDE}) { // curtains peeling off both sides of the foot, low and slower
+            float sgn = u < 0.5 ? -1. : 1.;
+            float a = sgn * (0.62 + 0.62 * pow(rnd(1.), 0.8));
+            vec2 hd = rot2(d, a);
+            float th = 0.32 + 0.4 * rnd(2.) + 0.15 * ph;
+            float spd = speed * (0.3 + 0.32 * pow(rnd(3.), 0.7));
+            v = spd * vec3(hd.x * cos(th), sin(th), hd.y * cos(th));
+            p = o + vec3(l.x, 0., l.y) * sgn * width * (0.3 + 0.25 * rnd(4.)) + vec3(d.x, 0., d.y) * (rnd(5.) - .4) * 0.3 + vec3(0., 0.03, 0.);
+            if (rnd(6.) < 0.45) { kind = K_SHEET; rad = 0.011 * (0.8 + 0.4 * rnd(7.)); brk = 0.08 + 0.22 * rnd(8.); memb = E3.z * 0.5; }
+            else { rad = beadRad(11.); brk = 0.5 + rnd(12.); }
+            age0 = rnd(9.) * gap;
+            preAdvance(p, v, age0);
+          } else if (type == ${EM.ROOSTER}) { // the tail pulled up behind the foot as it lifts out
+            vec3 j = rndSphere(1.);
+            float up = speed * (0.32 + 0.26 * pow(w, 1.3));
+            v = vec3(d.x, 0., d.y) * speed * (0.04 + 0.16 * rnd(2.)) + vec3(0., up, 0.) + vec3(l.x, 0., l.y) * (u - .5) * speed * 0.18 + j * 0.25;
+            p = o + vec3(l.x, 0., l.y) * (u - .5) * width * 0.4 + vec3(0., 0.03, 0.);
+            if (rnd(3.) < 0.6) { kind = K_SHEET; rad = 0.013 * (0.8 + 0.4 * rnd(5.)); brk = 0.12 + 0.4 * rnd(6.) * w; memb = E3.z * 0.4; }
+            else { rad = beadRad(7.); brk = 0.5 + rnd(8.); }
+            age0 = rnd(9.) * gap;
+            preAdvance(p, v, age0);
+          } else if (type == ${EM.RAKE}) { // where a thrown arc comes down: a skidding splash, beads hopping on along d
+            float r = rnd(1.);
+            vec3 s = rndSphere(2.);
+            vec2 hd = rot2(d, (u - .5) * 1.5);
+            p = o + vec3(d.x, 0., d.y) * (w - .5) * width + vec3(l.x, 0., l.y) * (rnd(3.) - .5) * width * 0.6 + vec3(0., 0.02, 0.);
+            float sp = sqrt(power);
+            if (r < 0.5) { // hopping beads: keep most of the horizontal speed, low hop
+              v = vec3(hd.x, 0., hd.y) * speed * (0.35 + 0.4 * rnd(4.)) + vec3(0., (0.5 + 1.4 * rnd(5.)) * sp, 0.);
+              rad = beadRad(6.);
+              brk = 0.5 + rnd(7.);
+            } else if (r < 0.75) { // a little lip of film, leaning forward
+              float a = (u - .5) * 2.4;
+              vec2 rd = rot2(d, a);
+              v = vec3(rd.x, 0., rd.y) * (0.6 + 1.0 * rnd(4.)) * sp * speed * 0.3 + vec3(0., (1.2 + 1.8 * pow(rnd(5.), 0.6)) * sp, 0.);
+              kind = K_SHEET; rad = 0.008 + 0.004 * rnd(6.); brk = 0.06 + 0.18 * rnd(7.); memb = 0.15;
+            } else if (r < 0.9) { // upward spatter
+              v = s * 0.8 * sp + vec3(0., (1.5 + 2.2 * rnd(4.)) * sp, 0.) + vec3(d.x, 0., d.y) * speed * 0.15;
+              rad = beadRad(6.) * 0.8;
+              brk = 0.5 + rnd(7.);
+            } else {
+              kind = K_MIST; rad = 0.002 + 0.0015 * rnd(4.); brk = 0.8 + 1.2 * rnd(5.);
+              v = s * 1.2 * sp + vec3(0., 0.6 * sp, 0.) + vec3(d.x, 0., d.y) * speed * 0.2;
+            }
+          } else if (type == ${EM.CROWN_SHEET}) { // the ring wall of a stomp: flares out, rim splits into fingers
             float a = u * 2. * PI;
             vec2 rd = vec2(cos(a), sin(a));
-            float rim = smoothstep(0.7, 1.0, w);
-            float fing = pow(max(0., cos(a * ${c.fingers.toFixed(1)} + gSeed * 6.283)), 4.);
-            float spd = speed * (0.35 + 0.65 * pow(w, 0.8)) * (1. + rim * (0.05 + 0.3 * fing));
-            float th = mix(1.36, 1.14, w) + (rnd(1.) - .5) * 0.05;
+            float rim = smoothstep(0.72, 1.0, w);
+            float fing = pow(max(0., cos(a * ${c.fingers.toFixed(1)} + gSeed * 6.283)), 6.);
+            float spd = speed * (0.42 + 0.58 * pow(w, 0.8)) * (1. + rim * (0.04 + 0.34 * fing));
+            float th = mix(1.32, 1.04, w) + (rnd(1.) - .5) * 0.03 - 0.08 * rim * (1. - fing);
             v = spd * vec3(rd.x * cos(th), sin(th), rd.y * cos(th));
-            v += (vec3(rnd(2.), rnd(3.), rnd(4.)) - .5) * spd * 0.006;
-            p = vec3(o.x + rd.x * width * (0.55 + 0.45 * w), o.y + 0.02 + 0.06 * w, o.z + rd.y * width * (0.55 + 0.45 * w));
+            v += (vec3(rnd(2.), rnd(3.), rnd(4.)) - .5) * spd * 0.004;
+            p = vec3(o.x + rd.x * width * (0.6 + 0.4 * w), o.y + 0.02 + 0.05 * w, o.z + rd.y * width * (0.6 + 0.4 * w));
             kind = K_SHEET;
-            rad = ${c.sheetRadius.toFixed(4)} * (0.8 + 0.4 * rnd(5.)) * (1. + 0.35 * rim * fing);
-            brk = 0.18 + 0.45 * vnoise(vec2(u * 18. + gSeed * 17., w * 5.)) + 0.25 * (1. - w);
+            rad = ${c.sheetRadius.toFixed(4)} * (0.8 + 0.4 * rnd(5.));
+            brk = 0.2 + 0.3 * vnoise(vec2(u * 18. + gSeed * 17., w * 5.)) + 0.25 * (1. - w) - 0.1 * rim * fing;
             memb = speed * sqrt(1.0 / n);
-          } else if (type < 4.5) { // CROWN_JET — the column that rises from the crater
+          } else if (type == ${EM.CROWN_JET}) { // the Worthington jet that rises from the closing crater
             vec3 j = rndSphere(1.);
-            v = vec3(j.x * 0.35, speed * (0.45 + 0.75 * pow(w, 1.4)), j.z * 0.35);
-            p = o + vec3(j.x * 0.07, 0.02, j.z * 0.07);
+            v = vec3(j.x * 0.25, speed * (0.4 + 0.75 * pow(w, 1.6)), j.z * 0.25);
+            p = o + vec3(j.x * 0.05, 0.02, j.z * 0.05);
             kind = K_SHEET;
-            rad = 0.024 * (0.8 + 0.4 * rnd(5.));
-            brk = 0.35 + 0.5 * rnd(6.);
-            memb = speed * sqrt(0.08 / n);
-          } else if (type < 5.5) { // SPRAY — a loose cone of droplets (E3.x elevation, E3.y half-angle)
+            rad = 0.016 * (0.8 + 0.4 * rnd(5.));
+            brk = 0.25 + 0.5 * w * rnd(6.);
+            memb = 0.05;
+            age0 = rnd(9.) * gap;
+            preAdvance(p, v, age0);
+          } else if (type == ${EM.SPRAY}) { // a loose cone of droplets (E3.x elevation, E3.y half-angle)
             float el = E3.x, ha = E3.y;
             vec3 ax = vec3(d.x * cos(el), sin(el), d.y * cos(el));
             vec3 dir = normalize(ax + rndSphere(1.) * tan(ha) * 1.4);
             v = dir * speed * (0.3 + 0.8 * rnd(4.));
             p = o + rndSphere(5.) * width * 0.5 + vec3(0., 0.04, 0.);
-            rad = mix(0.005, 0.016, pow(rnd(6.), 2.2));
+            rad = beadRad(6.);
             brk = 0.4 + rnd(7.);
-            if (rnd(8.) < 0.28) { kind = K_MIST; rad = 0.0025 + 0.002 * rnd(9.); brk = 1.4 + 1.8 * rnd(10.); v *= 0.8; }
-          } else if (type < 6.5) { // SWEEP — water flung off a hand dragged through the pool
+            if (rnd(8.) < 0.15) { kind = K_MIST; rad = 0.0025 + 0.002 * rnd(9.); brk = 1.0 + 1.4 * rnd(10.); v *= 0.8; }
+          } else if (type == ${EM.SWEEP}) { // a hand trailing through the pool: a curl of water lifted ahead and to the sides
             vec3 b = vec3(E3.x, o.y, E3.y);
             vec2 bv = E3.zw;
-            p = mix(o, b, u) + vec3(l.x, 0., l.y) * (rnd(1.) - .5) * width * 0.6 + vec3(0., 0.03, 0.);
-            float lift = (0.5 + 1.9 * pow(rnd(2.), 0.7)) * power;
-            v = vec3(bv.x, 0., bv.y) * (0.35 + 0.6 * rnd(3.)) + vec3(0., lift, 0.) + rndSphere(4.) * 0.5 * power;
-            rad = mix(0.006, 0.016, pow(rnd(5.), 2.));
-            brk = 0.5 + rnd(6.);
-            if (rnd(7.) < 0.2) { kind = K_MIST; rad = 0.0025; brk = 1.2 + 1.5 * rnd(8.); }
+            float bs = length(bv);
+            float sgn = rnd(1.) < 0.5 ? -1. : 1.;
+            p = mix(o, b, u) + vec3(l.x, 0., l.y) * sgn * width * (0.2 + 0.3 * rnd(2.)) + vec3(0., 0.02, 0.);
+            float lift = (0.5 + 1.8 * pow(rnd(3.), 0.6)) * (0.5 + 0.9 * power) * clamp(0.6 + bs * 0.22, 0.6, 2.2);
+            v = vec3(bv.x, 0., bv.y) * (0.55 + 0.6 * rnd(4.)) + vec3(l.x, 0., l.y) * sgn * bs * (0.08 + 0.3 * rnd(5.)) + vec3(0., lift, 0.);
+            v += rndSphere(6.) * 0.25 * power;
+            float r = rnd(7.);
+            if (r < 0.4) { kind = K_SHEET; rad = 0.009 + 0.004 * rnd(8.); brk = 0.06 + 0.16 * rnd(10.); memb = 0.12; }
+            else if (r < 0.92) { rad = beadRad(8.) * 0.9; brk = 0.5 + rnd(10.); }
+            else { kind = K_MIST; rad = 0.0025; brk = 0.8 + 1.0 * rnd(10.); }
+            age0 = rnd(9.) * 0.016;          // one frame of path: fill it continuously
+            preAdvance(p, v, age0);
           } else { // MIST — fine droplets that hang: E3.x = 0 cloud, 1 along a kick's fan, 2 around a crown
             vec3 s = rndSphere(1.);
             kind = K_MIST;
             rad = 0.002 + 0.0025 * rnd(5.);
-            brk = 1.4 + 2.2 * rnd(6.);
+            brk = 1.0 + 1.8 * rnd(6.);
             float mode = E3.x;
             if (mode > 1.5) {
               float a = u * 2. * PI; vec2 rd = vec2(cos(a), sin(a));
@@ -242,10 +321,10 @@ export class ParticleSim {
               p = o + vec3(rd.x, 0., rd.y) * width * (0.6 + 0.6 * rnd(4.)) + vec3(0., 0.05, 0.);
             } else if (mode > 0.5) {
               float uL = u * 2. - 1.;
-              float phi = uL * ${k.spread.toFixed(3)} * 1.15;
-              float th = mix(${k.elevCentre.toFixed(3)}, ${k.elevEdge.toFixed(3)}, uL * uL) + (rnd(2.) - .5) * 0.4;
+              float phi = uL * ${k.spread.toFixed(3)} * 1.2;
+              float th = ${k.elevLow.toFixed(3)} + (rnd(2.) - .3) * 0.6;
               vec2 hd = rot2(d, phi);
-              float spd = speed * (0.15 + 0.85 * pow(rnd(3.), 0.8));
+              float spd = speed * (0.3 + 0.8 * pow(rnd(3.), 0.7));
               v = spd * vec3(hd.x * cos(th), sin(th), hd.y * cos(th)) + s * 0.5;
               p = vec3(o.x + l.x * uL * width * 0.5, o.y + 0.05, o.z + l.y * uL * width * 0.5) + s * 0.08;
             } else {
@@ -262,15 +341,41 @@ export class ParticleSim {
           float idx = float(c.y) * uSide + float(c.x);
 
           for (int e = 0; e < MAX_EM; e++) {
-            if (e >= uEmCount) break;
+            if (e >= uEmCount || idx >= uCount) break;
             vec4 E0 = uEm[e * 4];
             float local = idx - E0.x;
             if (local < 0.) local += uCount;
             if (local < E0.y) {
-              vec3 p, v; float kind, rad, brk, memb;
-              spawn(e, local, E0.y, p, v, kind, rad, brk, memb);
-              oPos = vec4(p, 0.); oVel = vec4(v, pPack(kind, rad)); oAux = vec4(brk, memb, E0.w, 0.); oLand = vec4(0.);
+              vec3 p, v; float kind, rad, brk, memb, age0;
+              spawn(e, local, E0.y, p, v, kind, rad, brk, memb, age0);
+              oPos = vec4(p, age0); oVel = vec4(v, pPack(kind, rad)); oAux = vec4(brk, memb, E0.w, 0.); oLand = vec4(0.);
               return;
+            }
+          }
+          if (P.w < 0. && idx >= uCount && uObsOn > 0.5) {
+            // obstacle-spray slot: look at the water flowing into a random point on a solid's face
+            gI = idx; gSeed = fract(uTime * 7.31);
+            if (rnd(1.) < ${O.tryRate.toFixed(3)}) {
+              vec4 S = texelFetch(tObs, ivec2(int(min(rnd(2.) * uObsN, uObsN - 1.)), 0), 0);
+              vec2 n = S.zw;
+              vec4 ws = waterState(S.xy + n * 0.22);
+              vec2 vel = ws.gb;
+              float vn = -dot(vel, n) + max(ws.r, 0.) * ${O.heapGain.toFixed(2)};   // flow into the face (+ a heap piling on it)
+              float prob = clamp((vn - ${O.minSpeed.toFixed(2)}) / ${O.rangeSpeed.toFixed(2)}, 0., 1.);
+              if (rnd(3.) < prob * (0.4 + 0.6 * prob)) {
+                vec2 tang = vel - n * dot(vel, n);
+                float up = (0.7 + vn * ${O.lift.toFixed(2)}) * (0.45 + 0.75 * pow(rnd(4.), 0.7));
+                vec3 p = vec3(S.x + n.x * 0.04, waterSurfaceY(S.xy + n * 0.22) + 0.02, S.y + n.y * 0.04);
+                vec3 v = vec3(n.x, 0., n.y) * vn * (0.12 + 0.45 * rnd(5.)) + vec3(tang.x, 0., tang.y) * 0.6 + vec3(0., up, 0.) + rndSphere(6.) * 0.3;
+                float kind = K_DROP, rad = beadRad(7.), brk = 0.5 + rnd(8.), memb = 0.;
+                float r = rnd(9.);
+                if (r < 0.35) { kind = K_SHEET; rad = 0.01 + 0.004 * rnd(10.); brk = 0.08 + 0.25 * rnd(11.); memb = 0.1; }
+                else if (r > 0.9) { kind = K_MIST; rad = 0.0022; brk = 0.8 + rnd(11.); }
+                float a0 = rnd(12.) * uDt;
+                preAdvance(p, v, a0);
+                oPos = vec4(p, a0); oVel = vec4(v, pPack(kind, rad)); oAux = vec4(brk, memb, gSeed, 0.); oLand = vec4(0.);
+                return;
+              }
             }
           }
           if (P.w < 0.) { oPos = vec4(P.xyz, -1.); oVel = V; oAux = A; oLand = vec4(0.); return; }
@@ -289,7 +394,7 @@ export class ParticleSim {
             float r = rnd(21.);
             v += rndSphere(22.) * (0.08 + 0.3 * r);
             if (r < 0.1) { kind = K_MIST; rad = 0.0028; A.x = age + 1.2 + 1.6 * rnd(23.); }
-            else { rad *= mix(0.42, 0.72, rnd(24.)); A.x = age + 0.5 + rnd(25.); }
+            else { float q = rnd(24.); rad *= mix(0.16, 0.5, q * q); A.x = age + 0.5 + rnd(25.); }
           } else if (kind == K_DROP && rad > 0.011 && age > A.x) {
             rad *= 0.78; A.x = age + 0.6 + rnd(26.);
           }
@@ -305,7 +410,7 @@ export class ParticleSim {
           } else {
             vec3 wind = uWind * ${SPLASH.windGain.toFixed(3)} * (kind == K_MIST ? 1.0 : 0.35);
             vec3 vr = v - wind;
-            float k = ${SPLASH.dragK.toFixed(5)} / max(rad, 0.0015) * (kind == K_MIST ? 0.9 : 1.0);
+            float k = (kind == K_MIST ? ${SPLASH.mistDragK.toFixed(5)} : ${SPLASH.dragK.toFixed(5)}) / max(rad, 0.0015);
             // turbulence: cheap divergence-ish field, strongest on fine spray
             float tAmt = ${SPLASH.turbulence.toFixed(2)} * clamp(0.004 / rad, 0.05, 1.0);
             vec3 q = p * 1.7 + vec3(0., uTime * 0.9, 0.);
@@ -342,9 +447,11 @@ export class ParticleSim {
             if (kind != K_MIST && kind != K_FILM && spd > ${SPLASH.landing.secondarySpeed.toFixed(2)} && rad > 0.005
                 && h < ${SPLASH.landing.secondaryChance.toFixed(2)} * clamp((spd - 2.) / 5., 0., 1.)) {
               // bounce up as a smaller droplet: a corona of secondary spray around the impact
+              // oblique hits skip on as hopping beads (keep most of the horizontal speed), steep ones splash up
               vec3 s = rndSphere(30.);
-              v = vec3(v.x * 0.3 + s.x * imp * 0.35, imp * (0.25 + 0.35 * h2), v.z * 0.3 + s.z * imp * 0.35);
-              rad *= 0.5; kind = K_DROP;
+              float obl = clamp(length(v.xz) / max(imp, 0.1) * 0.5, 0., 1.);
+              v = vec3(v.x * mix(0.25, 0.6, obl) + s.x * imp * 0.3, imp * mix(0.45, 0.2, obl) * (0.6 + 0.8 * h2), v.z * mix(0.25, 0.6, obl) + s.z * imp * 0.3);
+              rad *= 0.6; kind = K_DROP;
               p.y = surf + 0.005;
               L.x *= 0.6;
               A.x = age + 0.5;
@@ -377,7 +484,27 @@ export class ParticleSim {
   get land() { return this.read.textures[3]; }
 
   /** true while anything may be airborne or still landing (sim + rendering can be skipped otherwise) */
-  get active() { return this.time <= this.activeUntil; }
+  get active() { return this.time <= this.activeUntil || this.obsOn; }
+
+  /** water is moving near (x, z): let the obstacle-spray slots watch the solids around it for a while */
+  agitate(x: number, z: number, strength = 1) {
+    const until = this.time + SPLASH.obstacle.watch * Math.min(1, Math.max(0.3, strength));
+    if (until <= this.agitatedUntil && Math.hypot(x - this.agitX, z - this.agitZ) < 2) return;
+    this.agitatedUntil = Math.max(this.agitatedUntil, until);
+    this.agitX = x; this.agitZ = z;
+    // screen bounds for whatever the solids near here may throw
+    const R = SPLASH.obstacle.reach;
+    const box = new THREE.Box3();
+    const P = this.obsPts;
+    for (let i = 0; i < P.length; i += 4) {
+      if (Math.hypot(P[i] - x, P[i + 1] - z) < R) box.expandByPoint(new THREE.Vector3(P[i], -0.5, P[i + 1]));
+    }
+    if (box.isEmpty()) return;
+    box.min.x -= 1.2; box.min.z -= 1.2; box.max.x += 1.2; box.max.z += 1.2; box.max.y = 3.2;
+    this.boxes.push({ min: box.min, max: box.max, until: this.agitatedUntil + 2 });
+  }
+
+  private get obsOn() { return this.time < this.agitatedUntil + 2; }
 
   get liveEstimate() {
     let n = 0;
@@ -387,10 +514,10 @@ export class ParticleSim {
 
   /** queue an emission; particles are allocated from the ring immediately and spawned on the next update */
   emit(e: Emitter, life = 3.5) {
-    const n = Math.min(Math.floor(e.count), this.count);
+    const n = Math.min(Math.floor(e.count), this.ring);
     if (n <= 0) return;
     const start = this.cursor;
-    this.cursor = (this.cursor + n) % this.count;
+    this.cursor = (this.cursor + n) % this.ring;
     this.queue.push({ ...e, count: n, start });
     this.activeUntil = Math.max(this.activeUntil, this.time + life + 1.5);
     this.recent.push({ n, until: this.time + life });
@@ -434,6 +561,7 @@ export class ParticleSim {
     });
     const u = this.updateMat.uniforms;
     u.uEmCount.value = batch.length;
+    u.uObsOn.value = this.time < this.agitatedUntil ? 1 : 0;
     u.uDt.value = dt;
     u.tPos.value = this.pos;
     u.tVel.value = this.vel;
@@ -449,5 +577,6 @@ export class ParticleSim {
     this.rt.forEach((r) => r.dispose());
     this.updateMat.dispose();
     this.initMat.dispose();
+    this.obsTex.dispose();
   }
 }
