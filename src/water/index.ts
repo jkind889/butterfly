@@ -1,39 +1,53 @@
-import * as THREE from 'three';
 import { SIM_DOMAIN, WATER_LEVEL } from '../core/layout';
-import { LAYER_WATER, type Ctx, type Impulse, type Module, type Stroke, type WaterAPI } from '../core/types';
+import type { Ctx, Impulse, Module, Stroke, WaterAPI } from '../core/types';
+import { Reflection } from './reflection';
+import { WaterSim } from './sim';
+import { Surface } from './surface';
 
 /**
- * PLACEHOLDER — replaced by the water module's real implementation.
- * A flat tinted sheet that satisfies WaterAPI so dependants can be developed against it.
+ * WATER — GPU shallow-water simulation of the flooded stage + the reflective surface that shows it.
+ * See sim.ts / simShaders.ts for the solver, surface*.ts for shading, params.ts for every tuning knob.
  */
 export default function createWater(): Module {
+  let sim: WaterSim;
+  let refl: Reflection;
+  let surface: Surface;
+
   return {
     name: 'water',
     init(ctx: Ctx) {
-      const mesh = new THREE.Mesh(
-        new THREE.PlaneGeometry(1600, 1600).rotateX(-Math.PI / 2),
-        new THREE.MeshStandardMaterial({ color: 0x3a78b8, roughness: 0.08, metalness: 0.0, transparent: true, opacity: 0.72 }),
-      );
-      mesh.position.y = WATER_LEVEL;
-      mesh.layers.set(LAYER_WATER);
-      ctx.scene.add(mesh);
-
-      const blank = new THREE.DataTexture(new Float32Array([0, 0, 0, 0]), 1, 1, THREE.RGBAFormat, THREE.FloatType);
-      blank.needsUpdate = true;
-      const one = new THREE.DataTexture(new Float32Array([1, 1, 1, 1]), 1, 1, THREE.RGBAFormat, THREE.FloatType);
-      one.needsUpdate = true;
-      ctx.u.waterState.value = blank;
-      ctx.u.waterCaustics.value = one;
+      sim = new WaterSim(ctx);
+      refl = new Reflection(ctx);
+      surface = new Surface(ctx, sim, refl, { u: sim.swellU, c: sim.swellC });
+      ctx.u.waterState.value = sim.exported.texture;
+      ctx.u.waterCaustics.value = sim.caustics.texture;
+      ctx.u.waterBounds.value.set(SIM_DOMAIN.minX, SIM_DOMAIN.minZ, 1 / SIM_DOMAIN.size, WATER_LEVEL);
 
       const api: WaterAPI = {
         level: WATER_LEVEL,
-        domain: { ...SIM_DOMAIN, res: ctx.quality.simRes },
-        splats: new THREE.Scene(),
-        addStroke(_s: Stroke) {},
-        addImpulse(_i: Impulse) {},
-        heightAt: () => WATER_LEVEL,
+        domain: { ...SIM_DOMAIN, res: sim.N },
+        splats: sim.splats,
+        addStroke: (s: Stroke) => sim.addStroke(s),
+        addImpulse: (i: Impulse) => sim.addImpulse(i),
+        heightAt: (x: number, z: number) => sim.heightAt(x, z),
       };
       ctx.water = api;
+      (window as any).__water = { sim, refl, surface };
+    },
+    update(dt: number) {
+      sim.update(dt);
+    },
+    prePass() {
+      refl.render();
+    },
+    resize() {
+      refl.resize();
+      surface.setReflection(refl);
+    },
+    dispose() {
+      sim.dispose();
+      refl.dispose();
+      surface.dispose();
     },
   };
 }

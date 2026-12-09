@@ -33,71 +33,170 @@ export const STAGE = {
   poolDepth: 0.85,
 };
 
-/** Rotunda (the curved back wall with three stepped stages). */
+/**
+ * Rotunda (the curved back wall with three stepped stages). Each tier's `r` is the radius of its INNER face;
+ * walls extend outward from there. The rotunda is a "C": the arc is open toward the front (+Z). Upper tiers step
+ * IN toward the oculus, so the ledges between them read as broad soffits from below.
+ */
 export const ROTUNDA = {
   /** wall arc, polar degrees (see convention above) */
-  arcStart: -120,
-  arcEnd: 115,
+  arcStart: -122,
+  arcEnd: 103,
+  /** thickness of the lower (arcade) wall; the gallery walls are thinner (see `gallery*.t`) */
   wallThickness: 0.6,
   /** stage 1 — blind arcade (recessed arched niches with thin gold trim, slim pilasters) */
-  lower: { r: 7.5, y0: 0, y1: 3.8, bays: 20 },
-  cornice1: { y0: 3.8, y1: 4.1 },
-  /** stage 2 — lower window gallery (real openings: sky and sunlight pass through) */
-  gallery1: { r: 7.2, y0: 4.1, y1: 6.0 },
-  cornice2: { y0: 6.0, y1: 6.25 },
-  /** stage 3 — upper window gallery, stepped further in toward the oculus */
-  gallery2: { r: 6.3, y0: 6.25, y1: 7.9 },
+  lower: { r: 7.6, y0: 0, y1: 3.6, bays: 15 },
+  /** projecting ledge over the arcade; its underside is a broad soffit reaching in from the arcade face */
+  cornice1: { y0: 3.6, y1: 3.95 },
+  /** stage 2 — lower window gallery (real openings: sky and sunlight pass through, under the canopy) */
+  gallery1: { r: 7.0, y0: 3.95, y1: 5.45, bays: 17, t: 0.5 },
+  /** ledge between the galleries: a broad soffit from gallery 1 in to gallery 2 */
+  cornice2: { y0: 5.45, y1: 5.78 },
+  /**
+   * stage 3 — upper window gallery: a drum standing inside the canopy's hole (the oculus), so its windows open onto
+   * a light well with sky above; its coping at `y1` is the rim of the oculus seen from inside.
+   */
+  gallery2: { r: 5.6, y0: 5.78, y1: 7.08, bays: 20, t: 0.45 },
 };
 
-/** The massive annular roof slab with the open oculus. */
+/**
+ * The annular roof slab. The hole (`innerR`) is the oculus: open sky over the light well around the drum of
+ * gallery 2. The soffit is a shallow cone: `soffitIn` at the hole rising to `y0` at the rim, so the underside reads
+ * as one smooth sweep from the fascia to the oculus. Use `canopyUnderside(r)` for the soffit height at radius r.
+ * `y1` = top of the fascia on the visible (front/side) arc; behind the rotunda the rim drops to `y1Back` so the
+ * upper windows see sky. `crown` = the smaller raised ring on the roof over the entrance: a slotted parapet (posts +
+ * coping) on the arc polar 180° ± `halfArc`, between radii innerR..outerR, rising to `y1` (its base `y0` is buried
+ * in the slab). It shows above the front fascia from the hero camera, like the reference's top band.
+ */
 export const CANOPY = {
-  innerR: 4.2,
-  outerR: 12.0,
-  y0: 7.9,
-  y1: 9.3,
-  /** smaller raised ring on top (stepped silhouette) */
-  crown: { innerR: 4.2, outerR: 7.2, y0: 9.3, y1: 10.0 },
+  innerR: 6.2,
+  outerR: 10.0,
+  soffitIn: 6.1,
+  y0: 6.75,
+  y1: 7.38,
+  y1Back: 6.95,
+  /** top of the slab at the hole */
+  slabTop: 6.5,
+  crown: { innerR: 9.05, outerR: 9.38, y0: 6.95, y1: 7.95, halfArc: 31 },
 };
 
-/** Smooth cylindrical column carrying the canopy, front-right. */
-export const COLUMN = { x: 7.7, z: 7.85, radius: 1.2, baseRadius: 1.42, baseHeight: 0.9 };
+/** soffit (underside) height of the canopy at radius r from the rotunda centre */
+export function canopyUnderside(r: number): number {
+  const t = Math.min(1, Math.max(0, (r - CANOPY.innerR) / (CANOPY.outerR - CANOPY.innerR)));
+  return CANOPY.soffitIn + (CANOPY.y0 - CANOPY.soffitIn) * t;
+}
 
-/** Rectangular pier carrying the canopy, front-left (stands at the stage edge, in the water). */
-export const PIER = { x: -6.9, z: 9.0, sx: 1.3, sz: 1.6 };
+/** Smooth cylindrical column carrying the canopy, front-right (stands on the stage, just past the wall's end). */
+export const COLUMN = { x: 5.85, z: 3.0, radius: 1.0, baseRadius: 1.2, baseHeight: 0.8 };
 
 /** Curved outer arcade on the left: follows the canopy rim from the pier round to the side. */
 export const ARCADE = {
-  r: 11.3,
-  aStart: -142,
-  aEnd: -96,
-  thickness: 0.85,
-  /** two tall round-headed openings with gold-leaf reveals */
+  r: 9.6,
+  aStart: -144,
+  aEnd: -100,
+  thickness: 0.76,
+  /** two tall round-headed openings with gold-leaf reveals (height = from the stage top to the crown of the arch) */
   openings: [
-    { a: -131, width: 2.1, height: 6.1 },
-    { a: -110, width: 2.1, height: 6.1 },
+    { a: -135.3, width: 2.0, height: 5.2 },
+    { a: -113, width: 2.0, height: 5.2 },
   ],
 };
 
-/** Approximate rock masses: footprint circles + peak height. Used for collision and as a brief for the set. */
+/** Rectangular pier carrying the canopy, front-left: the front end of the arcade, standing in the water. */
+export const PIER = (() => {
+  const [x, z] = polar(ARCADE.r, ARCADE.aStart);
+  return { x, z, sx: 0.75, sz: 1.2 };
+})();
+
+/**
+ * Rock bodies: footprint circle (x, z, r) + peak height h. Each entry is one faceted boulder / basalt column cluster
+ * (several entries overlap to make a mass). The name prefix picks the style: `cliff` (tall body broken by vertical
+ * joints and bedding planes; capped under the canopy soffit), `shelf` (flat-topped slab), `mass` (big faceted
+ * boulder with cracks), `boulder` (small, on the stage). Geometry continues down to y ≈ −1.3 (below the pool floor).
+ * Used for collision (obstacles(): circle at 0.82 r, dome profile) and by the set to generate the geometry.
+ */
 export const ROCKS = [
-  { name: 'cliff-right', x: 12.6, z: 5.2, r: 4.4, h: 8.6 },
-  { name: 'shelf-right-front', x: 11.6, z: 12.6, r: 3.6, h: 3.3 },
-  { name: 'mass-left-front', x: -15.6, z: 9.4, r: 5.2, h: 5.6 },
-  { name: 'mass-left-back', x: -13.2, z: -2.6, r: 3.2, h: 3.6 },
-  { name: 'boulder-right', x: 5.4, z: 4.3, r: 0.75, h: 0.6 },
-  { name: 'boulder-left', x: -5.9, z: 0.4, r: 0.6, h: 0.5 },
+  // right cliff: fractured blocks behind and right of the column, tucked under / rising past the canopy edge
+  { name: 'cliff-a', x: 8.5, z: 1.4, r: 1.15, h: 7.0 },
+  { name: 'cliff-b', x: 9.3, z: 3.7, r: 1.2, h: 5.6 },
+  { name: 'cliff-c', x: 9.9, z: -0.4, r: 1.3, h: 7.8 },
+  { name: 'cliff-d', x: 10.9, z: 2.0, r: 1.35, h: 8.6 },
+  { name: 'cliff-e', x: 11.4, z: 4.6, r: 1.3, h: 7.0 },
+  { name: 'cliff-f', x: 11.6, z: -2.0, r: 1.4, h: 7.2 },
+  { name: 'cliff-g', x: 12.6, z: 0.6, r: 1.4, h: 8.0 },
+  { name: 'cliff-h', x: 10.3, z: 6.4, r: 1.2, h: 4.2 },
+  { name: 'cliff-i', x: 13.2, z: 3.4, r: 1.4, h: 6.4 },
+  { name: 'cliff-j', x: 12.4, z: 6.6, r: 1.3, h: 4.8 },
+  { name: 'cliff-k', x: 13.9, z: -1.6, r: 1.5, h: 6.0 },
+  // right front shelf: big flat-topped slabs in the water
+  { name: 'shelf-a', x: 7.1, z: 11.3, r: 2.3, h: 2.1 },
+  { name: 'shelf-b', x: 9.4, z: 10.0, r: 2.5, h: 2.6 },
+  { name: 'shelf-c', x: 11.7, z: 8.4, r: 2.3, h: 2.5 },
+  { name: 'shelf-d', x: 8.8, z: 13.1, r: 1.8, h: 1.0 },
+  // left front mass: one dark heap rising toward the left edge of the frame
+  { name: 'mass-left-a', x: -12.0, z: 10.6, r: 3.3, h: 4.7 },
+  { name: 'mass-left-b', x: -9.5, z: 8.7, r: 2.2, h: 2.7 },
+  { name: 'mass-left-c', x: -13.8, z: 7.0, r: 3.0, h: 5.0 },
+  { name: 'mass-left-d', x: -10.6, z: 12.9, r: 2.3, h: 1.9 },
+  { name: 'mass-left-e', x: -8.1, z: 10.8, r: 1.3, h: 0.9 },
+  // behind the rotunda on the left (seen through the arcade and the open side)
+  { name: 'mass-back-a', x: -11.6, z: -1.6, r: 2.4, h: 5.2 },
+  { name: 'mass-back-b', x: -12.4, z: -5.2, r: 2.6, h: 4.2 },
+  { name: 'mass-back-c', x: -9.8, z: -6.8, r: 1.8, h: 2.6 },
+  // small boulders on the stage
+  { name: 'boulder-right', x: 5.0, z: -3.7, r: 0.7, h: 0.55 },
+  { name: 'boulder-left', x: -6.0, z: -2.6, r: 0.6, h: 0.5 },
+  { name: 'boulder-col-a', x: 4.7, z: 5.0, r: 0.55, h: 0.42 },
+  { name: 'boulder-col-b', x: 5.5, z: 6.5, r: 0.75, h: 0.6 },
+  { name: 'boulder-col-c', x: 7.0, z: 5.5, r: 0.6, h: 0.5 },
 ];
 
-/** Curtain rails: fabric is pinned along a→b and hangs `drop` metres. Owned by the cloth module. */
-export const CURTAINS = [
-  { name: 'left', a: [-6.55, 4.0, 3.7], b: [-8.3, 4.0, 5.7], drop: 4.0 },
-  { name: 'arcade', a: [-9.35, 6.6, 6.4], b: [-8.0, 6.6, 8.1], drop: 6.2 },
-  { name: 'right', a: [6.5, 4.0, 3.2], b: [7.2, 4.0, 4.6], drop: 3.9 },
-] as const;
+/**
+ * Curtain rails. Owned by the cloth module.
+ * `a`/`b` are the rail centreline ends (world metres). Both ends are meant to land ON architecture: at run time the
+ * cloth module ray-casts from the rail toward each end and snaps it onto the built surface it finds within ~0.8 m
+ * (fitting a wall flange there); an end that finds nothing gets a drop rod up to the canopy soffit instead.
+ * `drop` = fabric length below the rings, `gather` = fabric width / rail length (fullness → pleats),
+ * `hangers` = extra drop rods from the soffit along the span.
+ * Positions are derived from the other layout numbers so they follow the walls if those move.
+ */
+export interface CurtainSpec {
+  name: string;
+  a: readonly [number, number, number];
+  b: readonly [number, number, number];
+  drop: number;
+  gather: number;
+  hangers: number;
+  /** shelter factor on the air reaching this curtain (1 = full scene wind + bay draft) */
+  wind?: number;
+  /** simulation detail (1 = full; lower = coarser grid, for curtains mostly seen from afar) */
+  detail?: number;
+}
+const railAt = (r: number, aDeg: number, y: number): [number, number, number] => {
+  const [x, z] = polar(r, aDeg);
+  return [x, y, z];
+};
+// left (the reference curtain): drawn across the end bay of the blind arcade, just inside the rotunda's left wall end.
+// The rail runs radially inward under the cornice-1 soffit, from a flange on the wall's inner face out to a drop rod
+// from the cornice-2 soffit (which reaches in to gallery 2). From the hero camera it sits just right of the pier,
+// over the first bays, like the reference.
+const LEFT_A = ROTUNDA.arcStart + 1.2;
+const LEFT_Y = ROTUNDA.cornice1.y0 - 0.14;
+export const CURTAINS: readonly CurtainSpec[] = [
+  {
+    name: 'left',
+    a: railAt(ROTUNDA.lower.r, LEFT_A, LEFT_Y),
+    b: railAt(ROTUNDA.gallery2.r + 0.2, LEFT_A, LEFT_Y),
+    drop: LEFT_Y - 0.04,
+    gather: 2.0,
+    hangers: 0,
+    wind: 0.8,
+  },
+];
 
 /** Hero composition: reproduces the wide reference frame. `fitWidth` metres must fit across the frame at the target. */
 export const CAMERA = {
-  hero: { pos: [0.0, 1.55, 31.0], target: [0.2, 4.15, 0.0], fitWidth: 33.5 },
+  hero: { pos: [-0.8, 2.0, 33.0], target: [-1.1, 3.75, 0.0], fitWidth: 28.2 },
   /** closest dolly position (scroll moves hero → near). You can never pull back further than hero. */
   near: { pos: [0.6, 1.15, 12.5], target: [0.0, 2.6, 0.0] },
 } as const;
