@@ -4,7 +4,7 @@ import { SPLASH } from './config';
 import { Interaction } from './interact';
 import { Landing } from './landing';
 import { FluidRenderer } from './render';
-import { Choreo } from './kick';
+import { Choreo, kickResponse } from './kick';
 import { EM, ParticleSim } from './sim';
 
 /**
@@ -40,8 +40,9 @@ export default function createSplash(): Module {
           const l = Math.hypot(e.dirX, e.dirZ) || 1;
           const dirX = e.dirX / l, dirZ = e.dirZ / l;
           if (e.kind === 'fan') {
-            const speed = e.speed * SPLASH.kick.speedGain * (0.85 + 0.15 * p);
-            choreo.kick(e.x, e.z, dirX, dirZ, speed, p, e.width ?? 0.6);
+            // same sizing as a kick of that body speed, without driving a foot through the water
+            const { size, launch } = kickResponse(e.speed, p);
+            choreo.kick(e.x, e.z, dirX, dirZ, launch, size, false);
           } else if (e.kind === 'crown') {
             const C = SPLASH.crown;
             choreo.crown(e.x, e.z, e.speed * C.speedGain * (0.7 + 0.3 * p), p, e.width ?? C.radius);
@@ -67,7 +68,7 @@ export default function createSplash(): Module {
         resize: (w, h) => fluid.resize(w, h),
       };
       ctx.pipeline.addEffect(effect);
-      interaction = new Interaction(ctx, sim, api);
+      interaction = new Interaction(ctx, sim, choreo);
 
       // one unprompted kick after the reveal; automated captures (navigator.webdriver) opt in with ?attract
       const params = new URLSearchParams(location.search);

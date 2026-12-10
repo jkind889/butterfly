@@ -1,24 +1,8 @@
 import * as THREE from 'three';
 import { ARCADE, COLUMN, DEG, PIER, canopyUnderside, floorHeight } from '../core/layout';
-import { Soup, bend, box, extrude, fixWinding, lathe, type Geo } from './geom';
+import { bend, box, extrude, lathe, lining, type Geo } from './geom';
 
 const v2 = (x: number, y: number) => new THREE.Vector2(x, y);
-
-/** quads along an open 2D path (flat bay space), from z0 to z1, normals = left-of-travel for a CCW contour */
-function strip(path: THREE.Vector2[], z0: number, z1: number): Geo {
-  const s = new Soup();
-  for (let i = 0; i < path.length - 1; i++) {
-    const p = path[i], q = path[i + 1];
-    const dx = q.x - p.x, dy = q.y - p.y;
-    const l = Math.hypot(dx, dy);
-    if (l < 1e-6) continue;
-    const n = new THREE.Vector3(dy / l, -dx / l, 0);
-    s.quad(new THREE.Vector3(p.x, p.y, z0), new THREE.Vector3(q.x, q.y, z0), new THREE.Vector3(q.x, q.y, z1), new THREE.Vector3(p.x, p.y, z1), n);
-  }
-  const g = s.build();
-  fixWinding(g);
-  return g;
-}
 
 export const SUPPORT_BASE = -1.05;
 
@@ -50,7 +34,7 @@ export function buildArcade(): { pale: Geo[]; gold: Geo[] } {
   pale.push(bend(extrude(contour, [], -t / 2, t / 2, { outerSides: false }), R, ARCADE.aStart));
   pale.push(bend(box(-0.001, 0.001, yb, yt, -t / 2, t / 2, { px: true, py: true, ny: true, pz: true, nz: true }), R, ARCADE.aStart));
   pale.push(bend(box(L - 0.001, L + 0.001, yb, yt, -t / 2, t / 2, { nx: true, py: true, ny: true, pz: true, nz: true }), R, ARCADE.aStart));
-  for (const p of reveals) gold.push(bend(strip(p, -t / 2, t / 2), R, ARCADE.aStart, 0.12));
+  for (const p of reveals) gold.push(bend(lining(p, -t / 2, t / 2), R, ARCADE.aStart, 0.12));
   return { pale, gold };
 }
 

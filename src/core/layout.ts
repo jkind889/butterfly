@@ -27,8 +27,8 @@ export const WATER_LEVEL = 0.07;
 /** The pale circular stage plinth. Beyond `radius` the floor falls away into the pool / sea. */
 export const STAGE = {
   radius: 9.6,
-  /** radial width of the slope from stage top (y=0) down to the pool floor */
-  lipWidth: 1.5,
+  /** radial width of the slope from stage top (y=0) down to the pool floor (a rounded step: bullnose → riser → foot) */
+  lipWidth: 1.0,
   /** pool / sea floor is at y = -poolDepth */
   poolDepth: 0.85,
 };
@@ -135,9 +135,9 @@ export const ROCKS = [
   { name: 'shelf-c', x: 11.7, z: 8.4, r: 2.3, h: 2.8 },
   { name: 'shelf-d', x: 8.8, z: 13.1, r: 1.8, h: 1.2 },
   // left front mass: one dark heap rising toward the left edge of the frame, stepping down toward the pier
-  { name: 'mass-left-a', x: -10.6, z: 10.4, r: 2.6, h: 5.6 },
+  { name: 'mass-left-a', x: -10.6, z: 10.4, r: 2.6, h: 6.1 },
   { name: 'mass-left-b', x: -8.9, z: 9.0, r: 2.0, h: 3.4 },
-  { name: 'mass-left-c', x: -12.4, z: 7.4, r: 2.6, h: 6.0 },
+  { name: 'mass-left-c', x: -12.4, z: 7.4, r: 2.6, h: 7.0 },
   { name: 'mass-left-d', x: -10.0, z: 13.2, r: 2.2, h: 2.2 },
   { name: 'mass-left-e', x: -7.6, z: 11.2, r: 1.3, h: 1.4 },
   // behind the rotunda on the left (seen through the arcade and the open side)
@@ -195,9 +195,18 @@ export const CURTAINS: readonly CurtainSpec[] = [
   },
 ];
 
-/** Hero composition: reproduces the wide reference frame. `fitWidth` metres must fit across the frame at the target. */
+/**
+ * Hero composition: reproduces the wide reference frame. `fitWidth` metres must fit across the frame at the target.
+ * `portrait` composes tall screens (phones) deliberately instead of letterboxing the wide frame in sky: as the aspect
+ * falls from `from` to `to`, the fitted width narrows to `width` metres (pier to column) and the view pitches down
+ * until the highest point of the canopy crown (`top`) sits `margin` (fraction of the frame height) below the top
+ * edge — the rotunda large and high, sky trimmed, and a generous foreground of water under the thumb.
+ */
 export const CAMERA = {
-  hero: { pos: [-0.6, 1.9, 34.5], target: [-1.1, 3.95, 0.0], fitWidth: 28.3, fitHeight: 13.6, minWidth: 24 },
+  hero: {
+    pos: [-0.6, 1.9, 34.5], target: [-1.1, 3.95, 0.0], fitWidth: 28.3, fitHeight: 13.6, minWidth: 24,
+    portrait: { from: 1.0, to: 0.62, width: 16.4, top: [0.0, CANOPY.crown.top, CANOPY.crown.topR], margin: 0.11 },
+  },
   /** closest dolly position (scroll moves hero → near). You can never pull back further than hero. */
   near: { pos: [0.6, 1.15, 12.5], target: [0.0, 2.6, 0.0] },
 } as const;

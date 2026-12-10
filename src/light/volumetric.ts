@@ -24,6 +24,9 @@ export interface VolumetricParams {
   fogHeight: { value: number };
 }
 
+/** in-set density (× gain) below which the shadow march is skipped (see render) */
+const MARCH_MIN_DENSITY = 0.0016;
+
 export function createVolumetric(ctx: Ctx, params: VolumetricParams): Effect & { debug: { value: number } } {
   const fsq = new FullscreenPass();
   // q=low (volumetrics off): no shadow march, analytic height fog only, at ¼ res
@@ -79,7 +82,10 @@ export function createVolumetric(ctx: Ctx, params: VolumetricParams): Effect & {
         // ceiling of the shaded volume: the canopy soffit (6.1 m at the hole → 6.75 m at the rim), rising into the
         // oculus light well inside the drum
         float ceil = mix(7.0, 6.1 + 0.17 * (r - 6.2), smoothstep(5.4, 6.4, r));
-        float inside = (1.0 - smoothstep(9.4, 10.6, r)) * (1.0 - smoothstep(ceil - 0.6, ceil + 0.3, p.y));
+        // inside the drum (open to the sky) the haze thins out over the top ~3 m instead of stopping at a flat
+        // ceiling: a sunlit flat-topped slab there is seen through the oculus as a bright translucent ellipse
+        float soft = mix(3.0, 0.6, smoothstep(5.0, 6.4, r));
+        float inside = (1.0 - smoothstep(9.4, 10.6, r)) * (1.0 - smoothstep(ceil - soft, ceil + 0.3, p.y));
         float hfall = exp(-max(p.y, 0.0) / uFogHeight);
         return mix(uOutside * hfall, uInside * (0.6 + 0.4 * hfall), inside);
       }
@@ -96,6 +102,10 @@ export function createVolumetric(ctx: Ctx, params: VolumetricParams): Effect & {
         float phase = mix(hg(mu, uG), hg(mu, -0.25), 0.35) * 12.566;  // normalised so isotropic = 1
         float jit = ign(gl_FragCoord.xy + vec2(uFrame * 5.588, uFrame * 3.17));
         float dt = tMax / float(max(STEPS, 1));
+        // haze in the set seen against the sky (through the oculus, the open front) has no depth cue behind it and
+        // reads as a flat translucent ellipse filling the opening; against walls the same haze reads as shafts.
+        // Rays that end in the sky therefore see a thinner set haze.
+        float skyW = sky ? 0.3 : 1.0;
         vec3 scat = vec3(0.0);
         float T = 1.0;
         vec3 sunS = uSunColor * phase * uGain;
@@ -103,7 +113,7 @@ export function createVolumetric(ctx: Ctx, params: VolumetricParams): Effect & {
         for (int i = 0; i < STEPS; i++){
           float t = (float(i) + jit) * dt;
           vec3 p = uCameraPos + rd * t;
-          float sig = density(p);
+          float sig = density(p) * skyW;
           float lit = sunShadowHard(p);
           float a = sig * dt;
           scat += T * a * (sunS * lit + ambS);
@@ -125,6 +135,12 @@ export function createVolumetric(ctx: Ctx, params: VolumetricParams): Effect & {
     depthTest: false,
     depthWrite: false,
   });
+
+  // the same pass without the shadow march (analytic height fog only): used when the preset's in-set density is too
+  // thin to see (the clear lilac air), which saves the march, the temporal resolve and the blur
+  const fogMat = marchMat.clone();
+  fogMat.defines = { STEPS: 0, SCALE: scale };
+  fogMat.uniforms = marchMat.uniforms;
 
   // temporal resolve: history reprojected through this frame's depth, variance-clipped to the current neighbourhood
   const resolveMat = new THREE.ShaderMaterial({
@@ -279,8 +295,18 @@ export function createVolumetric(ctx: Ctx, params: VolumetricParams): Effect & {
       const depth = ctx.pipeline.main.depthTexture;
       marchMat.uniforms.tDepth.value = depth;
       marchMat.uniforms.uFrame.value = temporal ? ctx.clock.frame % 64 : 0;
-      fsq.render(renderer, low, marchMat);
+      // below ~0.0015 /m (× gain) the shafts are invisible next to the analytic fog; skip the march entirely
+      const doMarch = march && params.inside.value * params.gain.value > MARCH_MIN_DENSITY;
+      fsq.render(renderer, low, doMarch ? marchMat : fogMat);
       let vol = low.texture;
+      if (!doMarch) {
+        histValid = false;
+        compMat.uniforms.tColor.value = input;
+        compMat.uniforms.tVol.value = vol;
+        compMat.uniforms.tDepth.value = depth;
+        fsq.render(renderer, output, compMat);
+        return;
+      }
       if (temporal) {
         const dst = hist[histIdx];
         resolveMat.uniforms.tCur.value = low.texture;

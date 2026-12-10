@@ -15,6 +15,7 @@ import { createVolumetric } from './volumetric';
 /** world-space box that holds everything that should cast / receive crisp sun shadows */
 const SHADOW_BOX = new THREE.Box3(new THREE.Vector3(-21.5, -1.0, -13.5), new THREE.Vector3(18.5, 10.6, 16.5));
 const BLEND_SECONDS = 2.5;
+const SHADOW_RES_MAX = 2048;
 const PI = Math.PI;
 
 export default function createLight(): Module {
@@ -126,6 +127,7 @@ export default function createLight(): Module {
     const fx = worldFxUniforms(ctx);
     fx.uFxBounce.value.copy(p.sun.color).lerp(p.water.tint, 0.25).multiplyScalar(0.3 * p.waterBounce);
     fx.uFxFloorBounce.value.copy(p.bounce).multiplyScalar(0.6);
+    fx.uFxRim.value.copy(p.sun.color).multiplyScalar(p.rim);
 
     vol.inside.value = p.vol.inside;
     vol.outside.value = p.vol.outside;
@@ -173,10 +175,13 @@ export default function createLight(): Module {
       sun = new THREE.DirectionalLight(0xffffff, PI);
       sun.name = 'sun';
       sun.castShadow = true;
-      sun.shadow.mapSize.set(ctx.quality.shadowRes, ctx.quality.shadowRes);
+      // capped at 2048: measured on an M3 at 1600×900, 4096 cost ~1.1 ms more per frame (map render + the volumetric
+      // march's 30 shadow taps per pixel) for edges that are indistinguishable at a tighter PCF radius
+      const shadowRes = Math.min(ctx.quality.shadowRes, SHADOW_RES_MAX);
+      sun.shadow.mapSize.set(shadowRes, shadowRes);
       sun.shadow.bias = -0.00015;
       sun.shadow.normalBias = 0.025;
-      sun.shadow.radius = ctx.quality.tier === 'low' ? 1.5 : 2.2;
+      sun.shadow.radius = ctx.quality.tier === 'low' ? 1.5 : 1.6;
       // layers: render only LAYER_WORLD into the shadow map regardless of which camera triggers it.
       // (three treats a shadow-camera mask containing only layer 0 as "use the camera's layers", so add bit 31.)
       sun.shadow.camera.layers.set(LAYER_WORLD);
@@ -218,7 +223,7 @@ export default function createLight(): Module {
       ctx.pipeline.addEffect(createBloom(ctx, bloom));
       ctx.pipeline.addEffect(createOutput(ctx, grade));
       if (import.meta.env.DEV) {
-        (window as any).__light = { PRESETS, cur, sun, refit: fitShadow, apply: () => { applyPreset(cur, 0); fitShadow(); envDirty = true; } };
+        (window as any).__light = { PRESETS, cur, sun, fill, bounce, hemi, fx: worldFxUniforms(ctx), refit: fitShadow, apply: () => { applyPreset(cur, 0); fitShadow(); envDirty = true; } };
       }
     },
     update(dt: number) {

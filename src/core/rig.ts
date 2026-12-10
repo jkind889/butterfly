@@ -125,14 +125,30 @@ export class Rig {
     let vfov = (2 * Math.atan(halfW / dist / aspect)) / DEG;
     // optional `fitHeight`: on screens less wide than the reference, don't open up more than this many metres
     // vertically (crop the flanks instead), but never show less than `minWidth` of the width
+    // optional `portrait` (layout.ts): on tall screens narrow the fitted width and pitch down (see below)
+    const por = (CAMERA.hero as { portrait?: { from: number; to: number; width: number; top: readonly number[]; margin: number } }).portrait;
+    const pw = por ? THREE.MathUtils.smoothstep(aspect, por.to, por.from) : 0;
+    const portraitW = por ? 1 - pw : 0; // 1 at `to` and taller, 0 at `from` and wider
     const fitH = (CAMERA.hero as { fitHeight?: number }).fitHeight;
     if (fitH) {
-      const minW = ((CAMERA.hero as { minWidth?: number }).minWidth ?? CAMERA.hero.fitWidth * 0.8) / 2;
+      let minW = ((CAMERA.hero as { minWidth?: number }).minWidth ?? CAMERA.hero.fitWidth * 0.8) / 2;
+      if (por) minW = THREE.MathUtils.lerp(minW, por.width / 2, portraitW);
       vfov = Math.min(vfov, Math.max((2 * Math.atan(fitH / 2 / dist)) / DEG, (2 * Math.atan(minW / dist / aspect)) / DEG));
     }
     vfov = THREE.MathUtils.clamp(vfov, 12, 58);
     cam.fov = THREE.MathUtils.lerp(vfov, Math.min(58, vfov * 1.25), t);
     cam.updateProjectionMatrix();
+
+    if (por && portraitW > 0) {
+      // pitch down until the crown's highest point sits `margin` below the top edge (never pitch up)
+      const hz = Math.hypot(por.top[0] - this.pos.x, por.top[2] - this.pos.z);
+      const e = Math.atan2(por.top[1] - this.pos.y, hz);
+      const want = e - Math.atan((1 - 2 * por.margin) * Math.tan((cam.fov * DEG) / 2));
+      const th = Math.hypot(this.target.x - this.pos.x, this.target.z - this.pos.z);
+      const cur = Math.atan2(this.target.y - this.pos.y, th);
+      const pitch = THREE.MathUtils.lerp(cur, Math.min(cur, want), portraitW * (1 - t));
+      this.target.y = this.pos.y + Math.tan(pitch) * th;
+    }
 
     const sway = 1 - t * 0.5;
     cam.position.copy(this.pos);

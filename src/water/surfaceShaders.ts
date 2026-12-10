@@ -113,6 +113,7 @@ uniform float uDx;
 uniform float uNormalGain, uReflDist, uF0Shallow, uF0Deep, uReflGain, uAbsorb, uAbsorbBase;
 uniform float uRefract, uCaustic, uCausticSim, uCausticScale, uGlitter, uFoam, uFoamScale, uWindRipple, uBreath;
 uniform float uFresMaxShallow, uFresPow, uDeepFrom, uDeepTo, uCrest, uPoolSat, uPoolGain, uLipFoam;
+uniform float uChop, uFilmNormal, uPoolAbsorb, uFresPowDeep, uFresMaxDeep, uFresAct, uFilmLook, uFilmTint, uPoolTint, uPoolReflTint, uPace;
 uniform float uDebug;
 varying vec3 vWorld;
 
@@ -124,7 +125,7 @@ vec2 rippleGrad(vec2 p, float fade){
   vec2 g = vec2(0.0);
   float amp = 1.0, f = 2.2;
   for (int i = 0; i < 3; i++){
-    vec2 q = p * f - wd * uTime * (0.55 / f) + float(i) * 7.3;
+    vec2 q = p * f - wd * (uTime * uPace) * (0.5 / f) + float(i) * 7.3;
     float e = 0.07;
     float c = vnoise(q), cx = vnoise(q + vec2(e, 0.0)), cz = vnoise(q + vec2(0.0, e));
     g += amp * vec2(cx - c, cz - c) / e * f;
@@ -137,11 +138,11 @@ vec2 rippleGrad(vec2 p, float fade){
 vec2 breathGrad(vec2 p){
   const vec3 W[4] = vec3[4](vec3(0.94, 0.34, 3.6), vec3(-0.5, 0.87, 5.1), vec3(0.2, -0.98, 2.5), vec3(-0.83, -0.56, 7.3));
   vec2 g = vec2(0.0);
-  float env = vnoise(p * 0.11 + vec2(0.0, uTime * 0.05));
+  float env = vnoise(p * 0.11 + vec2(0.0, uTime * 0.03));
   for (int i = 0; i < 4; i++){
     float k = 6.2831853 / W[i].z;
     float e = 0.55 + 0.9 * (1.0 - abs(2.0 * fract(env * 1.7 + float(i) * 0.31) - 1.0));
-    g += -sin(k * dot(W[i].xy, p) - 1.5 * k * uTime + float(i) * 2.3) * W[i].xy * e;
+    g += -sin(k * dot(W[i].xy, p) - 0.85 * k * uTime + float(i) * 2.3) * W[i].xy * e;
   }
   return g * 0.0035;
 }
@@ -189,8 +190,8 @@ float causticFine(vec2 p, float t, float fade){
 float laceAt(vec2 q, float amt, vec2 sdir, float stretch){
   // stretch along the flow: bubbles drawn into streaks
   vec2 qs = vec2(dot(q, sdir) / stretch, dot(q, vec2(-sdir.y, sdir.x)));
-  vec2 f = voro(qs, uTime * 0.7);
-  vec2 g = voro(qs * 0.27 + 5.3, uTime * 0.25);
+  vec2 f = voro(qs, uTime * 0.7 * uPace);
+  vec2 g = voro(qs * 0.27 + 5.3, uTime * 0.25 * uPace);
   float wall = 1.0 - smoothstep(0.0, 0.32, f.y - f.x);      // bubble walls
   float net = 1.0 - smoothstep(0.0, 0.7, g.y - g.x);         // coarse net the foam gathers along
   float pat = 0.58 * wall + 0.42 * net;
@@ -259,8 +260,10 @@ void main(){
   foamAmt = max(foamAmt, smoothstep(0.2, 0.55, steep) * smoothstep(0.015, 0.06, st.r) * (1.0 - smoothstep(0.3, 0.9, depth)) * 0.7);
   float act = clamp(speed * 0.6 + foamAmt * 1.5 + steep * 4.0, 0.0, 1.0);
 
-  vec2 g = mix(sw.yz, gSim, m) * uNormalGain;
-  g += ch.yz * deep * mix(1.0, 0.4, m * stage) * (0.35 + 0.65 * lodFade);
+  // waves on the thin film are short and steep for their height: shade them steeper, so a passing ring shears the
+  // floor image and the sheen even 30 m away (the pool keeps the plain gain)
+  vec2 g = mix(sw.yz, gSim, m) * uNormalGain * mix(1.0, uFilmNormal, (1.0 - deep) * m);
+  g += ch.yz * deep * mix(1.0, uChop, m) * mix(1.0, 0.4, m * stage) * (0.35 + 0.65 * lodFade);
   float shelter = mix(1.0, 0.12, stage);
   // churned water (and the thin film rushing back into a kicked-out trench) is rough at the centimetre scale
   float thinFlow = (1.0 - smoothstep(0.012, 0.04, depth)) * smoothstep(0.15, 0.8, speed) * m;
@@ -284,7 +287,8 @@ void main(){
   float d0 = texture2D(uSceneDepth, suv).r;
   vec3 F0w = worldPosFromDepth(suv, d0);
   vec3 Nv = (uViewMatrix * vec4(N, 0.0)).xyz;
-  float thick0 = clamp(P.y - F0w.y, 0.0, 2.0);
+  float look = mix(uFilmLook, 1.0, deep);
+  float thick0 = clamp(P.y - F0w.y, 0.0, 2.0) * look;
   vec2 off = Nv.xy * uRefract * clamp(thick0 * 3.0, 0.0, 1.0) / max(dist * 0.06, 1.0);
   vec2 ruv2 = clamp(suv + off, vec2(0.001), vec2(0.999));
   float d2 = texture2D(uSceneDepth, ruv2).r;
@@ -292,32 +296,37 @@ void main(){
   if (Fw.y > P.y - 0.002 || d2 >= 1.0) { ruv2 = suv; Fw = F0w; }
   vec3 floorCol = texture2D(uSceneColor, ruv2).rgb;
   float path = d2 >= 1.0 && d0 >= 1.0 ? 50.0 : length(Fw - P);
-  float vdepth = max(P.y - Fw.y, 0.0);
+  float vdepthTrue = max(P.y - Fw.y, 0.0);
+  float vdepth = vdepthTrue * look;   // optical depth: the stage film looks like a thin skin
 
   // caustics on the floor: light enters the surface toward the sun from the floor point. Energy-conserving
   // (mean ≈ 1) so the sunlit floor keeps its tone; centimetre-scale net from the wind ripples + the simulated
   // wave focusing (moving bands under every ring)
   vec3 L = normalize(uSunDir);
-  vec2 entry = Fw.xz + L.xz / max(L.y, 0.2) * vdepth;
+  vec2 entry = Fw.xz + L.xz / max(L.y, 0.2) * vdepthTrue;
   vec2 euv = waterUv(entry);
   float cSim = mix(1.0, texture2D(tCaustics, clamp(euv, 0.0, 1.0)).r, waterDomainMask(euv));
   float floorLit = sunShadowHard(Fw + vec3(0.0, 0.02, 0.0));
-  float cGate = floorLit * smoothstep(0.002, 0.02, vdepth) * (1.0 - smoothstep(0.16, 0.5, vdepth)) * (1.0 - smoothstep(12.0, 45.0, dist));
+  float cGate0 = floorLit * smoothstep(0.002, 0.02, vdepthTrue) * (1.0 - smoothstep(0.16, 0.5, vdepthTrue));
+  // the fine net fades out by mid-distance; the wave-focused bands (sim resolution, no aliasing) carry on to the hero
+  // camera: bright bands sliding over the sunlit floor under every passing swell are the surest sign of a thin film
+  float cGate = cGate0 * (1.0 - smoothstep(12.0, 45.0, dist));
+  float cGateSim = cGate0 * (1.0 - 0.5 * smoothstep(20.0, 60.0, dist));
   float cTerm = 1.0;
-  if (cGate > 0.002){
-    float cf = causticFine(entry, uTime, smoothstep(0.12, 0.45, length(fwidth(P.xz)) / uCausticScale));
+  if (cGate0 > 0.002){
+    float cf = cGate > 0.002 ? causticFine(entry, uTime * uPace, smoothstep(0.12, 0.45, length(fwidth(P.xz)) / uCausticScale)) : 1.0;
     // calm film → a soft net; disturbed water focuses light much harder
     float cAct = 0.55 + 0.45 * vnoise(entry * 0.35 + uTime * 0.07) + act * 1.2;
-    cTerm = 1.0 + ((cf - 1.0) * uCaustic * cAct + (cSim - 1.0) * uCausticSim) * cGate;
+    cTerm = 1.0 + (cf - 1.0) * uCaustic * cAct * cGate + (cSim - 1.0) * uCausticSim * cGateSim;
     cTerm = clamp(cTerm, 0.55, 1.75);
     floorCol *= cTerm;
   }
 
   // absorption + in-scatter
-  vec3 sigma = (1.0 - clamp(uWaterTint, 0.0, 1.0)) * uAbsorb + uAbsorbBase;
+  vec3 sigma = ((1.0 - clamp(uWaterTint, 0.0, 1.0)) * uAbsorb + uAbsorbBase) * mix(1.0, uPoolAbsorb, deep);
   // art: absorb along a path capped by a few times the vertical depth, so the stage film stays pale and clear
   // even at grazing angles while the pool and sea go deep saturated blue
-  float pathEff = min(path, vdepth * 4.0 + 0.02);
+  float pathEff = min(path * look, vdepth * 4.0 + 0.01);
   vec3 T = exp(-sigma * pathEff);
   float litP = sunShadowHard(P);
   // in-scatter: the pool's own colour, pushed deeper and more saturated than the preset's base
@@ -325,15 +334,22 @@ void main(){
   vec3 scatter = deepCol * (0.42 + 0.48 * litP) * uPoolGain;
   vec3 refr = floorCol * T + scatter * (1.0 - T);
   // the film over pale stone barely tints it; the pool beyond the lip goes saturated
-  refr *= mix(vec3(1.0), clamp(uWaterTint * 1.1, 0.0, 1.2), (1.0 - deep) * 0.14 + deep * 0.3);
+  refr *= mix(vec3(1.0), clamp(uWaterTint * 1.1, 0.0, 1.2), (1.0 - deep) * uFilmTint + deep * uPoolTint);
 
   // ---------------- Fresnel (art-directed: clear when looking down, a strong mirror toward grazing)
+  // The film is held to a sheen at grazing angles (the floor reads first); disturbed water breaks into a brighter,
+  // broken mirror (many tilted facets) — the strongest cue for a kick from the hero camera; the pool keeps a mirror.
   float f0 = mix(uF0Shallow, uF0Deep, deep);
-  float fresMax = mix(uFresMaxShallow, 0.97, deep);
-  float fres = clamp(f0 + (fresMax - f0) * pow(1.0 - NdV, uFresPow), 0.0, 1.0);
+  float fresMax = mix(uFresMaxShallow, uFresMaxDeep, deep);
+  // (keyed on activity and on the simulated slope, so passing rings read as moving bands of mirror over the floor)
+  float actF = (1.0 - deep) * max(smoothstep(0.05, 0.7, act), smoothstep(0.02, 0.12, steep));
+  fresMax = mix(fresMax, max(fresMax, uFresAct), actF);
+  float fres = clamp(f0 + (fresMax - f0) * pow(1.0 - NdV, mix(uFresPow, uFresPowDeep, deep)), 0.0, 1.0);
   vec3 reflC = refl * uReflGain;
   float lum = dot(reflC, vec3(0.299, 0.587, 0.114));
   reflC = max(mix(vec3(lum), reflC, 1.12), 0.0);
+  // deep water: the mirror takes on a little of the water's own colour (reads as depth, not as glass)
+  reflC = mix(reflC, reflC * clamp(uWaterTint * 1.25, 0.0, 1.3), deep * uPoolReflTint);
   vec3 col = mix(refr, reflC, fres);
 
   // ---------------- sun glitter (HDR, shadowed by the canopy)
@@ -343,7 +359,7 @@ void main(){
   float broad = pow(NdH, 160.0) * 3.0;
   // glints: tiny random facets riding on the surface, livelier where the water is disturbed
   vec2 cell = floor(P.xz * 9.0);
-  vec2 rnd = hash22(cell + floor(uTime * 6.0)) - 0.5;
+  vec2 rnd = hash22(cell + floor(uTime * 5.0 * uPace)) - 0.5;
   vec3 Ng = normalize(N + vec3(rnd.x, 0.0, rnd.y) * (0.12 + 0.25 * act));
   float glint = pow(max(dot(Ng, H), 0.0), 3000.0) * 500.0 * lodFade;
   float sunF = 0.25 + 0.75 * fres;
@@ -353,7 +369,7 @@ void main(){
   // lines and trough shadows do)
   float cr = clamp(-curv * uCrest, -1.0, 1.0) * m * smoothstep(0.004, 0.03, depth);
   vec3 skyLine = mix(uSkyHorizon, uSkyZenith, 0.6) * 0.9 + uSunColor * litP * 0.06;
-  col = cr > 0.0 ? mix(col, max(col, skyLine) * 1.15, cr * 0.55 * (0.35 + 0.65 * fres)) : col * (1.0 + 0.3 * cr);
+  col = cr > 0.0 ? mix(col, max(col, skyLine) * 1.15, cr * 0.55 * (0.55 + 0.45 * fres)) : col * (1.0 + 0.3 * cr);
 
   // ---------------- foam / whitewater + contact lines (lace, never paint)
   vec3 foamCol = (uSunColor * litP * max(dot(N, L), 0.0) * 0.8 + uAmbSky * 0.85) * 0.85;
@@ -364,7 +380,7 @@ void main(){
   float isObj = step(floorHeight(F0w.xz) + 0.03, F0w.y);
   // lapping noise only where there is an edge to lap at
   bool nearEdge = sdf < 0.8 || isObj > 0.5 || abs(rr - 9.7) < 0.7;
-  float lapN = nearEdge ? vnoise3(vec3(P.xz * 1.9, uTime * 0.55)) : 0.5;
+  float lapN = nearEdge ? vnoise3(vec3(P.xz * 1.9, uTime * 0.6 * uPace)) : 0.5;
   float runup = (0.035 + max(st.r, 0.0) * 1.6 + speed * 0.05) * (0.45 + 1.1 * lapN);
   float contact = m * exp(-max(sdf, 0.0) / max(runup, 0.01)) * (0.35 + act * 0.9 + max(st.r, 0.0) * 8.0);
   // … and with anything else poking through (rocks, plinth): the opaque surface just under the water
@@ -373,7 +389,7 @@ void main(){
   // the stage edge: where the film meets the pool, small waves trip over the lip and break into a thin, broken line
   float lipW = 0.07 + 0.09 * lapN + max(st.r, 0.0) * 1.5;
   float lip = exp(-pow((rr - 9.66 - 0.12 * lapN) / lipW, 2.0)) * m;
-  float lap = (0.5 + 0.5 * smoothstep(-0.004, 0.015, st.r)) * smoothstep(0.3, 0.65, vnoise(P.xz * 1.6 + uTime * vec2(0.23, -0.15)));
+  float lap = (0.5 + 0.5 * smoothstep(-0.004, 0.015, st.r)) * smoothstep(0.3, 0.65, vnoise(P.xz * 1.6 + uTime * uPace * vec2(0.23, -0.15)));
   float foamTot = clamp(max(foamAmt, max(contact * 0.75, min(lip * lap * uLipFoam, 0.6))), 0.0, 1.0);
   // lace where bubbles are resolvable; its average coverage once they shrink below a couple of pixels
   float fpw = length(fwidth(P.xz));
@@ -391,10 +407,11 @@ void main(){
   col = mix(col, uSkyHorizon, smoothstep(350.0, 820.0, dist));
 
   if (cover < 1.0){
-    // kicked-away patch: wet stone, darker than dry and still glossy toward grazing
-    // kicked-away patch: dark wet stone with a patchy glossy sheen and streaks of water draining back
-    float sheen = 0.55 + 0.45 * vnoise(P.xz * 7.0 + vel * 0.3);
-    vec3 wetFloor = texture2D(uSceneColor, suv).rgb * 0.34 * (1.0 - 0.5 * fres) + reflC * (0.12 + 0.6 * fres) * sheen;
+    // kicked-away patch: bare wet stone. With the film this clear, the floor under it already reads as wet stone, so
+    // the patch is only a little darker (water still in the pores) with a patchy, broken gloss and draining streaks —
+    // it must not punch a dark hole into the pale floor
+    float sheen = 0.45 + 0.55 * vnoise(P.xz * 7.0 + vel * 0.3);
+    vec3 wetFloor = texture2D(uSceneColor, suv).rgb * 0.72 * (1.0 - 0.6 * fres) + reflC * fres * 0.9 * sheen;
     wetFloor = mix(wetFloor, foamCol, clamp(foamA, 0.0, 0.8));
     col = mix(wetFloor, col, cover);
   }

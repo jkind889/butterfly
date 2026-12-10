@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { FULLSCREEN_VERT } from '../core/glsl';
+import { WATER_LEVEL } from '../core/layout';
 import { FullscreenPass } from '../core/pipeline';
 import { SUN_SHADOW_GLSL, sunShadowUniforms } from '../core/shadow';
 import type { Ctx, EffectIO } from '../core/types';
@@ -26,7 +27,9 @@ void main(){
   float rad0 = pRad(V);
   float rad = rad0;
   // a sheet particle stands for a patch of membrane that grows as the sheet stretches, until it tears
-  if (kind == K_SHEET) rad = clamp(texelFetch(tAux, c, 0).g * P.w * 1.5, rad, 0.08);
+  float memb = kind == K_SHEET ? texelFetch(tAux, c, 0).g : 1.;
+  if (kind == K_SHEET) rad = clamp(memb * P.w * 1.5, rad, 0.11);
+  // ropes (torn membrane) and drops streak along their motion
   vec4 vc = viewMatrix * vec4(P.xyz, 1.);
   float dist = max(0.05, -vc.z);
   // beads smaller than a pixel or so are drawn by the bead/glint pass instead (smoothing them makes cotton)
@@ -36,7 +39,8 @@ void main(){
   vec3 vv = (viewMatrix * vec4(V.xyz, 0.)).xyz;
   vec2 sv = vv.xy; float sl = length(sv);
   vec2 ax = sl > 1e-4 ? sv / sl : vec2(1., 0.);
-  float stretch = 1. + min(sl * 0.004 / rEff, 0.6) * step(K_DROP - 0.5, kind) * step(kind, K_DROP + 0.5);
+  float rope = kind == K_SHEET && memb < 1e-5 ? 1. : 0.;
+  float stretch = 1. + min(sl * 0.004 / rEff, 0.6) * step(K_DROP - 0.5, kind) * step(kind, K_DROP + 0.5) + min(sl * 0.012 / rEff, 1.8) * rope;
   vFlat = kind == K_SHEET ? 0.35 : 0.85;
   // smoothing radius: a sheet is a smooth film, a bead stays round
   vBlur = kind == K_SHEET ? 1.25 : 0.45;
@@ -85,6 +89,7 @@ export class FluidRenderer {
   private blurA!: THREE.WebGLRenderTarget;
   private blurB!: THREE.WebGLRenderTarget;
   private thickRT!: THREE.WebGLRenderTarget;
+  private shadowRT!: THREE.WebGLRenderTarget;
   private depthMat: THREE.ShaderMaterial;
   private thickMat: THREE.ShaderMaterial;
   private blurMat: THREE.ShaderMaterial;
@@ -92,6 +97,8 @@ export class FluidRenderer {
   private mistMat: THREE.ShaderMaterial;
   private beadMat: THREE.ShaderMaterial;
   private beadScene = new THREE.Scene();
+  private shadowMat: THREE.ShaderMaterial;
+  private shadowScene = new THREE.Scene();
   private sprites: THREE.Mesh;
   private mist: THREE.Points;
   private spriteScene = new THREE.Scene();
@@ -219,7 +226,8 @@ export class FluidRenderer {
     this.compMat = new THREE.ShaderMaterial({
       defines: { ENV_NONE: 1 },
       uniforms: {
-        tInput: { value: null }, tFluid: { value: null }, tThick: { value: null }, tScene: { value: null },
+        tInput: { value: null }, tFluid: { value: null }, tThick: { value: null }, tScene: { value: null }, tShadow: { value: null },
+        uShadowMax: { value: R.shadowMax }, uShadowOn: { value: 0 },
         tEnv: { value: null }, tEnvCube: { value: null }, uEnvFlip: { value: 1 },
         uFluidRes: { value: new THREE.Vector2(1, 1) }, uRect: { value: new THREE.Vector4(0, 0, 1, 1) },
         uNear: ctx.u.cameraNear, uFar: ctx.u.cameraFar,
@@ -238,7 +246,8 @@ export class FluidRenderer {
       fragmentShader: /* glsl */ `
         precision highp float;
         varying vec2 vUv;
-        uniform sampler2D tInput, tFluid, tThick, tScene;
+        uniform sampler2D tInput, tFluid, tThick, tScene, tShadow;
+        uniform float uShadowMax, uShadowOn;
         uniform sampler2D tEnv; uniform samplerCube tEnvCube; uniform float uEnvFlip;
         uniform vec2 uFluidRes; uniform vec4 uRect;
         uniform mat4 uProjInverse, uViewInverse, uViewMatrix;
@@ -269,6 +278,8 @@ export class FluidRenderer {
 
         void main(){
           vec3 base = texture2D(tInput, vUv).rgb;
+          // sun shadow of the airborne water on the surface below it (saturates softly: water is mostly clear)
+          if (uShadowOn > 0.5) base *= 1. - uShadowMax * (1. - exp(-texture2D(tShadow, vUv).r));
           ivec2 fc = ivec2(vUv * uFluidRes);
           if (float(fc.x) < uRect.x || float(fc.y) < uRect.y || float(fc.x) >= uRect.z || float(fc.y) >= uRect.w) { gl_FragColor = vec4(base, 1.); return; }
           float lin = fluidAt(fc);
@@ -523,6 +534,81 @@ export class FluidRenderer {
     beads.frustumCulled = false;
     this.beadScene.add(beads);
 
+    // ---- the thrown water's shadow on the floor / water surface: each particle projected along the sun onto the
+    // rest plane, darkening what the camera sees there (only where that spot is itself in sun). A sheet of water
+    // reads against a pale sunlit floor by its shadow far more than by its own (mostly transparent) colour.
+    this.shadowMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tPos: { value: null }, tVel: { value: null }, tAux: { value: null }, tScene: { value: null }, tFluid: { value: null },
+        uSide: { value: sim.side }, uFocal: { value: 1 }, uFluidScale: { value: 1 }, uGain: { value: R.shadow },
+        uNear: ctx.u.cameraNear, uFar: ctx.u.cameraFar, uSunDir: ctx.u.sunDir,
+        ...sunShadowUniforms(ctx),
+      },
+      vertexShader: /* glsl */ `
+        uniform sampler2D tPos, tVel, tAux;
+        uniform float uSide, uFocal, uGain;
+        uniform vec3 uSunDir;
+        ${PARTICLE_GLSL}
+        ${SUN_SHADOW_GLSL}
+        out float vA; out float vLin;
+        void main(){
+          int id = gl_VertexID; int side = int(uSide);
+          ivec2 c = ivec2(id % side, id / side);
+          vec4 P = texelFetch(tPos, c, 0), V = texelFetch(tVel, c, 0);
+          float kind = pKind(V);
+          vec3 L = normalize(uSunDir);
+          float hgt = P.y - ${WATER_LEVEL.toFixed(3)};
+          if (P.w < 0. || kind == K_MIST || L.y < 0.05 || hgt < 0.02) { gl_Position = vec4(2., 2., 2., 1.); gl_PointSize = 0.; return; }
+          float rad = pRad(V);
+          float cov;
+          if (kind == K_SHEET) { float m = texelFetch(tAux, c, 0).g; rad = m > 0. ? clamp(m * P.w * 1.5, rad, 0.11) : rad * 1.6; cov = m > 0. ? 1. : 0.8; }
+          else cov = clamp(rad / 0.012, 0.15, 1.) * 0.6;
+          vec3 G = P.xyz - L * (hgt / L.y);
+          float lit = sunShadowHard(G + vec3(0., 0.02, 0.));
+          vec4 vc = viewMatrix * vec4(G, 1.);
+          float dist = max(0.1, -vc.z);
+          // the penumbra widens with height above the floor (the sun is ~0.5° wide; scattering widens it more)
+          float r = rad * 1.6 + hgt * 0.02;
+          float px = r * uFocal / dist;
+          float k = min(1., (px * px) / 2.25);
+          px = max(px, 1.5);
+          vA = uGain * cov * k * lit;
+          vLin = dist;
+          gl_Position = projectionMatrix * vc;
+          gl_PointSize = min(px * 2., 64.);
+        }`,
+      fragmentShader: /* glsl */ `
+        precision highp float;
+        uniform sampler2D tScene, tFluid; uniform float uFluidScale;
+        ${LINEARIZE_GLSL}
+        in float vA; in float vLin;
+        void main(){
+          vec2 q = gl_PointCoord * 2. - 1.;
+          float r2 = dot(q, q);
+          if (r2 > 1.) discard;
+          ivec2 fc = ivec2(gl_FragCoord.xy * 2.);
+          float scene = linDepth(texelFetch(tScene, fc, 0).r);
+          if (abs(scene - vLin) > 0.35 + vLin * 0.01) discard;     // only on the surface the shadow falls on
+          float fl = texelFetch(tFluid, ivec2(gl_FragCoord.xy * 2. * uFluidScale), 0).r;
+          if (fl > 0. && fl < vLin - 0.1) discard;                   // not on airborne water in front of it
+          float a = vA * (1. - r2) * (1. - r2);
+          gl_FragColor = vec4(a, 0., 0., 1.);
+        }`,
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.OneFactor,
+      blendDst: THREE.OneFactor,
+      depthTest: false,
+      depthWrite: false,
+      transparent: true,
+    });
+    const sgeo = new THREE.BufferGeometry();
+    sgeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(sim.count * 3), 3));
+    sgeo.setDrawRange(0, sim.count);
+    const shadows = new THREE.Points(sgeo, this.shadowMat);
+    shadows.frustumCulled = false;
+    this.shadowScene.add(shadows);
+
     this.mist = new THREE.Points(mgeo, this.mistMat);
     this.mist.frustumCulled = false;
     this.mistScene.add(this.mist);
@@ -533,12 +619,13 @@ export class FluidRenderer {
   resize(width: number, height: number) {
     this.w = Math.max(1, Math.round(width * this.scale));
     this.h = Math.max(1, Math.round(height * this.scale));
-    for (const t of [this.depthRT, this.blurA, this.blurB, this.thickRT]) t?.dispose();
+    for (const t of [this.depthRT, this.blurA, this.blurB, this.thickRT, this.shadowRT]) t?.dispose();
     this.depthRT = rt(this.w, this.h, this.floatType, { depth: true, rg: true });
     this.blurA = rt(this.w, this.h, this.floatType, { rg: true });
     this.blurB = rt(this.w, this.h, this.floatType, { rg: true });
     const tw = Math.max(1, Math.round(width * 0.5)), th = Math.max(1, Math.round(height * 0.5));
     this.thickRT = rt(tw, th, THREE.HalfFloatType, { linear: true });
+    this.shadowRT = rt(tw, th, THREE.HalfFloatType, { linear: true });
   }
 
   private box = new THREE.Box3();
@@ -655,6 +742,23 @@ export class FluidRenderer {
       this.fsq.render(renderer, this.blurB, this.blurMat);
       bu.uBlur.value = SPLASH.render.blurRadius;
     }
+
+    // 3b — shadow of the airborne water on the surface it falls on
+    if (SPLASH.render.shadow > 0) {
+      const sh = this.shadowMat.uniforms;
+      sh.tPos.value = this.sim.pos;
+      sh.tVel.value = this.sim.vel;
+      sh.tAux.value = this.sim.aux;
+      sh.tScene.value = sceneDepth;
+      sh.tFluid.value = this.blurB.texture;
+      sh.uFluidScale.value = this.scale;
+      sh.uFocal.value = focalFull * 0.5;
+      clearFull(this.shadowRT);
+      renderer.setRenderTarget(this.shadowRT);
+      renderer.render(this.shadowScene, cam);
+    }
+    this.compMat.uniforms.tShadow.value = this.shadowRT.texture;
+    this.compMat.uniforms.uShadowOn.value = SPLASH.render.shadow > 0 ? 1 : 0;
 
     // 4 — composite into the output
     const cu = this.compMat.uniforms;

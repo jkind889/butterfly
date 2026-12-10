@@ -69,6 +69,17 @@ uniform int uStrokeN;
 uniform vec2 uStrokeT;              // body path parameter at the start / end of this sub-step
 uniform float uBowGain;
 
+/**
+ * Along-path weight of one sub-step's segment p0→p1 at path coordinate sA: a trapezoid whose ramps (fixed width
+ * W = R/2) are centred on the segment ends, so the weights of consecutive sub-steps sum to exactly 1 at every point of
+ * the path whatever their lengths — no seam (and no row of teeth) where one sub-step's segment meets the next.
+ * Scaled by R/L so the total a point receives as a body passes stays ~R/L, as it was with per-capsule forcing.
+ */
+float alongWeight(float sA, float L, float R){
+  float W = 0.5 * R;
+  return (clamp(sA / W + 0.5, 0.0, 1.0) - clamp((sA - L) / W + 0.5, 0.0, 1.0)) * R / max(L, 0.25 * R);
+}
+
 /** sharp ring at the body's rim (m per sub-step): the high-frequency kick that seeds dispersive ripple trains */
 float strokeRim(vec2 x, float gain){
   float dh = 0.0;
@@ -78,10 +89,15 @@ float strokeRim(vec2 x, float gain){
     float R = B.x; float spd = length(B.yz);
     vec2 p0 = mix(A.xy, A.zw, uStrokeT.x), p1 = mix(A.xy, A.zw, uStrokeT.y);
     vec2 pa = x - p0, ba = p1 - p0;
-    float hh = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
-    float d = length(pa - ba * hh);
-    float ring = exp(-pow((d - 0.8 * R) / (0.28 * R + 0.05), 2.0));
-    dh += B.w * min(spd / 5.0, 1.6) * gain * (ring - 0.6 * exp(-pow(d / (0.5 * R), 2.0)));
+    float L = length(ba);
+    if (L < 1e-5) continue;
+    vec2 pdir = ba / L;
+    float sA = dot(pa, pdir);
+    float dl = length(pa - pdir * sA);
+    if (dl > 2.0 * R) continue;
+    // a ring running along both sides of the path, hollow along its centre (the wake)
+    float ring = exp(-pow((dl - 0.8 * R) / (0.28 * R + 0.05), 2.0));
+    dh += B.w * min(spd / 5.0, 1.6) * gain * alongWeight(sA, L, R) * (ring - 0.6 * exp(-pow(dl / (0.5 * R), 2.0)));
   }
   return dh;
 }
@@ -98,13 +114,23 @@ float strokeBow(vec2 x){
     vec2 dir = vb / spd;
     vec2 p0 = mix(A.xy, A.zw, uStrokeT.x), p1 = mix(A.xy, A.zw, uStrokeT.y);
     float swept = length(p1 - p0) / R;
-    vec2 rel = x - p1;
-    if (dot(rel, rel) > 16.0 * R * R) continue;
-    vec2 loc = vec2(dot(rel, dir), dot(rel, vec2(-dir.y, dir.x))) / R;
-    // crescent heaped ahead, hollow behind — equal areas, so the bow moves water rather than creating it
-    float ahead = exp(-((loc.x - 1.1) * (loc.x - 1.1) * 2.0 + loc.y * loc.y * 0.8));
-    float behind = exp(-((loc.x + 0.5) * (loc.x + 0.5) * 2.0 + loc.y * loc.y * 0.8));
-    dh += B.w * uBowGain * min(swept, 1.0) * min(spd / 5.0, 1.4) * (ahead - behind);
+    // cheap reject against the swept capsule
+    vec2 pa = x - p0, ba = p1 - p0;
+    float hh = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
+    vec2 rq = pa - ba * hh;
+    if (dot(rq, rq) > 16.0 * R * R) continue;
+    // the body's displacement is spread along the path it swept this sub-step (4 positions), so a fast drag leaves
+    // one continuous bow wave rather than a bead per sub-step
+    float acc = 0.0;
+    for (int k = 1; k <= 4; k++){
+      vec2 rel = x - mix(p0, p1, float(k) * 0.25);
+      vec2 loc = vec2(dot(rel, dir), dot(rel, vec2(-dir.y, dir.x))) / R;
+      // crescent heaped ahead, hollow behind — equal areas, so the bow moves water rather than creating it
+      float ahead = exp(-((loc.x - 1.1) * (loc.x - 1.1) * 2.0 + loc.y * loc.y * 0.8));
+      float behind = exp(-((loc.x + 0.5) * (loc.x + 0.5) * 2.0 + loc.y * loc.y * 0.8));
+      acc += 0.25 * (ahead - behind);
+    }
+    dh += B.w * uBowGain * min(swept, 1.0) * min(spd / 5.0, 1.4) * acc;
   }
   return dh;
 }
@@ -144,23 +170,34 @@ float applyBodies(vec2 x, float depth, inout vec2 vel){
     vec4 A = uStrokeA[i]; vec4 B = uStrokeB[i];
     float R = B.x; vec2 vb = B.yz; float pw = B.w;
     vec2 p0 = mix(A.xy, A.zw, uStrokeT.x), p1 = mix(A.xy, A.zw, uStrokeT.y);
-    vec2 pa = x - p0, ba = p1 - p0;
-    float hh = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
-    vec2 rel = pa - ba * hh;
-    float d = length(rel);
-    if (d > 2.4 * R) continue;
     float spd = length(vb);
     vec2 dir = vb / max(spd, 1e-4);
+    vec2 ba = p1 - p0;
+    float L = length(ba);
+    vec2 pdir = L > 1e-4 ? ba / L : dir;
+    // core: the body's capsule, extended back by half a radius so consecutive sub-steps overlap (dragging toward the
+    // body's velocity is nearly idempotent, so overlap is harmless — a gap would leave a notch per sub-step)
+    vec2 p0e = p0 - pdir * 0.5 * R;
+    vec2 pe = x - p0e, be = p1 - p0e;
+    float hh = clamp(dot(pe, be) / max(dot(be, be), 1e-8), 0.0, 1.0);
+    float d = length(pe - be * hh);
+    if (d > 2.4 * R) continue;
     float core = 1.0 - smoothstep(0.5 * R, R, d);
     // a foot only drives the top of the column: depth-averaged momentum = v · dig / depth
     float dig = uBodyDig * (0.4 + 0.6 * pw);
     float share = min(1.0, dig / max(depth, 0.02));
     vel = mix(vel, vb * uBodyGain * share, core * k * pw);
-    vec2 rad = d > 1e-4 ? rel / d : dir;
-    float front = smoothstep(-0.35, 0.7, dot(rad, dir));
-    float rim = smoothstep(0.45 * R, R, d) * (1.0 - smoothstep(R, 2.4 * R, d));
-    vel += rad * spd * uBodyPush * share * rim * front * pw * k;
-    foam += pw * (core * 0.6 + rim * front) * min(spd / 4.0, 1.5);
+    // water shoved aside: lateral to the path, weighted along it by a partition of unity across sub-steps (additive,
+    // so it must not double up or notch where segments meet)
+    vec2 pa = x - p0;
+    float sA = dot(pa, pdir);
+    vec2 perp = pa - pdir * sA;
+    float dl = length(perp);
+    vec2 rad = dl > 1e-4 ? perp / dl : vec2(-pdir.y, pdir.x);
+    float rim = smoothstep(0.45 * R, R, dl) * (1.0 - smoothstep(R, 2.4 * R, dl));
+    float wA = L > 1e-4 ? alongWeight(sA, L, R) : 0.0;
+    vel += rad * spd * uBodyPush * share * rim * 0.45 * wA * pw * k;
+    foam += pw * (core * 0.6 + rim * 0.45 * min(wA, 1.0)) * min(spd / 4.0, 1.5);
   }
   return foam;
 }
@@ -403,7 +440,7 @@ void main(){
   float eta = C.x + uDt * v;
   // selective hyper-diffusion: removes the 2Δx (checkerboard) mode that hard edges and the 13-point stencil can
   // excite, while metre-scale rings are untouched (damping ∝ (kΔx)⁴)
-  eta -= 0.006 * clamp(bih, -0.5, 0.5);
+  eta -= 0.009 * clamp(bih, -0.5, 0.5);
   // edges absorb
   float k = bC.b; eta *= 1.0 - k * 0.2; v *= 1.0 - k * 0.2;
   eta = clamp(eta, -uMaxEta, uMaxEta);
@@ -512,7 +549,7 @@ float H(vec2 uv){ return texture2D(tWater, uv).r; }
 // cheap procedural ripple height (metres) for calm-water light play
 float windH(vec2 p){
   vec2 w = uWind; float ws = length(w) + 0.4;
-  float t = uTime;
+  float t = uTime * 0.6; // slow drift: these stand in for gentle wind ripples on a sheltered film
   float h = 0.0;
   h += sin(dot(p, vec2(1.9, 1.2)) + t * 2.1) * 0.5;
   h += sin(dot(p, vec2(-1.3, 2.3)) - t * 1.7) * 0.4;

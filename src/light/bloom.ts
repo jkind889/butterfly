@@ -39,7 +39,8 @@ export function createBloom(ctx: Ctx, params: BloomParams): Effect {
         vec3 col;
         #if PREFILTER
           col = karis(j, k, l, m) * 0.5 + karis(a, b, d, e) * 0.125 + karis(b, c, e, f) * 0.125 + karis(d, e, g, h) * 0.125 + karis(e, f, h, i) * 0.125;
-          col = min(col, vec3(60.0));
+          // clamp HDR hot spots (sun glints on the gold reveals, the sun disc) so they glow but never bloom into a disc
+          col = min(col, vec3(16.0));
           float br = max(col.r, max(col.g, col.b));
           float knee = uThreshold * 0.6;
           float soft = clamp(br - uThreshold + knee, 0.0, 2.0 * knee);

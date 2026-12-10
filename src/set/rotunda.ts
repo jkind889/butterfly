@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { CANOPY, DEG, ROTUNDA, canopyUnderside } from '../core/layout';
-import { Soup, archOutline, band, bend, box, extrude, fixWinding, lathe, latheVar, rectOutline, type Geo } from './geom';
+import { Soup, archOutline, band, bend, box, extrude, lathe, latheVar, lining, rectOutline, type Geo } from './geom';
 import { Hull, chamfer, footprint, rng } from './rocks';
 
 /**
@@ -62,22 +62,6 @@ function segmentalOutline(x0: number, x1: number, y0: number, y1: number, rise: 
   return pts;
 }
 
-/** quads lining an opening along a 2D path (bay space), from z0 to z1, facing into the opening */
-function goldLining(path: THREE.Vector2[], z0: number, z1: number): Geo {
-  const s = new Soup();
-  for (let i = 0; i < path.length - 1; i++) {
-    const p = path[i], q = path[i + 1];
-    const dx = q.x - p.x, dy = q.y - p.y;
-    const l = Math.hypot(dx, dy);
-    if (l < 1e-6) continue;
-    const n = new THREE.Vector3(dy / l, -dx / l, 0);
-    s.quad(new THREE.Vector3(p.x, p.y, z0), new THREE.Vector3(q.x, q.y, z0), new THREE.Vector3(q.x, q.y, z1), new THREE.Vector3(p.x, p.y, z1), n);
-  }
-  const g = s.build();
-  fixWinding(g);
-  return g;
-}
-
 /** two slim pilaster strips either side of bay boundary u, on a shared base, under a shared capital */
 function pilasterPair(u: number, capTop: number, out: Geo[]) {
   out.push(box(u - 0.26, u + 0.26, 0, 0.3, 0, 0.2, { ny: true }));
@@ -126,7 +110,7 @@ export function buildRotunda(): Buckets {
     // wall body behind: its front face is the niche back, its back face the exterior
     plaster.push(box(0, b, 0, H1 + OV, -T1, -dN, { px: true, nx: true, py: true, ny: true }));
     // gold border: a lining on the first few cm of the reveal + a narrow band on the face around the opening
-    gold.push(goldLining(archPath(cx, nw, 0.0, spring, 0.0, 28), -0.075, 0.0));
+    gold.push(lining(archPath(cx, nw, 0.0, spring, 0.0, 28), -0.075, 0.0));
     gold.push(band(archPath(cx, nw, 0.0, spring, 0.022, 28), 0.05, 0, 0.018));
     // raised rectangular panel moulding above the niche, and a tall outline framing the bay field
     const top = spring + nw / 2;

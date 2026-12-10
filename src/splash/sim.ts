@@ -128,6 +128,7 @@ export class ParticleSim {
         uEm: { value: this.emUniform }, uEmCount: { value: 0 },
         uWind: ctx.u.wind,
         uWaterState: ctx.u.waterState, uWaterBounds: ctx.u.waterBounds,
+        uVolUnit: { value: SPLASH.landing.unitVolume * 65536 / (this.count - this.obsSlots) },
       },
       vertexShader: FULLSCREEN_VERT,
       fragmentShader: /* glsl */ `
@@ -135,7 +136,7 @@ export class ParticleSim {
         layout(location = 0) out vec4 oPos; layout(location = 1) out vec4 oVel;
         layout(location = 2) out vec4 oAux; layout(location = 3) out vec4 oLand;
         uniform sampler2D tPos, tVel, tAux;
-        uniform float uDt, uTime, uSide, uCount, uObsN, uObsOn;
+        uniform float uDt, uTime, uSide, uCount, uObsN, uObsOn, uVolUnit;
         uniform sampler2D tObs;
         uniform vec4 uEm[MAX_EM * 4];
         uniform int uEmCount;
@@ -180,17 +181,22 @@ export class ParticleSim {
             // the thrown sheet is ONE surface parameterised by (lateral position uL, emission phase sp): this
             // sub-emission covers phases (s − ds, s]; water released earlier is pre-advanced by its head start, so
             // consecutive sub-emissions join into a continuous film. Early water: low, fast, long; late: steep, slow.
+            // third coordinate (R3 sequence): where across the sheet's height this water is, base (slow) → rim (fast).
+            // The sheet stays one connected curtain from the foot up to its rim; the slow base falls back first.
+            u = fract(gSeed + i * 0.8191725134); w = fract(gSeed * 1.618 + i * 0.6710436067);
+            float q = fract(gSeed * 2.414 + i * 0.5497004779);
+            float f = mix(${k.baseSpeed.toFixed(3)}, 1., pow(q, 0.55));
             float ds = gap / ${k.duration.toFixed(4)};
             float sp = clamp(ph - w * ds, 0., 1.);
             float ks = E3.w;                                   // per-kick seed: noise is continuous across sub-emissions
             float uL = (u * 2. - 1.) * (1. + 0.3 * (vnoise(vec2(sp * 7. + ks * 5., u > 0.5 ? 3. : 9.)) - .5)); // ragged side edges
             vec2 nq = vec2(uL * 1.6 + ks * 13., sp * 2.2 + ks * 7.);
             vec3 wav = vec3(vnoise(nq), vnoise(nq + 17.3), vnoise(nq + 41.7)) - .5;
-            float edge = max(smoothstep(0.7, 1.0, abs(uL)), 1. - smoothstep(0.0, 0.25, sp));
+            float edge = max(max(smoothstep(0.7, 1.0, abs(uL)), 1. - smoothstep(0.0, 0.25, sp)), smoothstep(0.93, 1.0, f));
             float fing = pow(max(0., sin((uL * ${k.fingers.toFixed(1)} * 0.5 + ks * 3.) * PI)), 4.) * edge;
-            float spd = speed * mix(1.0, 0.7, sp) * (1. - 0.14 * uL * uL) * (1. + 0.07 * wav.z) * (1. + 0.3 * fing);
+            float spd = speed * f * mix(0.96, 0.9, sp) * (1. - 0.1 * uL * uL) * (1. + 0.07 * wav.z) * (1. + 0.25 * fing);
             float phi = uL * ${k.spread.toFixed(3)} * (0.85 + 0.3 * sp) + wav.x * 0.12;
-            float th = mix(${k.elevLow.toFixed(3)}, ${k.elevHigh.toFixed(3)}, sp) - 0.1 * uL * uL + wav.y * 0.12 - 0.1 * fing;
+            float th = mix(${k.elevLow.toFixed(3)}, ${k.elevHigh.toFixed(3)}, sp) + 0.12 * (1. - f) - 0.1 * uL * uL + wav.y * 0.1 - 0.08 * fing;
             vec2 hd = rot2(d, phi);
             v = spd * vec3(hd.x * cos(th), sin(th), hd.y * cos(th));
             v += (vec3(rnd(1.), rnd(2.), rnd(3.)) - .5) * spd * 0.004;
@@ -199,20 +205,20 @@ export class ParticleSim {
             kind = K_SHEET;
             rad = ${k.sheetRadius.toFixed(4)} * (0.85 + 0.3 * rnd(7.));
             // tearing: holes open in patches (smooth noise over the surface), edges and leading rim first
-            brk = 0.2 + 0.45 * vnoise(vec2(uL * 4. + ks * 31., sp * 5. + ks)) + 0.2 * sp - 0.16 * edge;
+            brk = (${k.tearBase.toFixed(3)} + ${k.tearRange.toFixed(3)} * vnoise(vec2(uL * 3. + ks * 31., q * 3. + sp * 2. + ks)) + 0.15 * sp - 0.2 * edge - 0.1 * fing) * mix(0.6, 1., f);
             memb = E3.z;
             age0 = w * gap;
             preAdvance(p, v, age0);
           } else if (type == ${EM.FAN_DROPS}) { // beads shot off the leading rim: fastest, lowest, fly furthest
             float uL = u * 2. - 1.;
-            float spd = speed * (0.98 + 0.2 * pow(rnd(1.), 0.6)) * (1. - 0.1 * uL * uL);
+            float spd = speed * (0.9 + 0.12 * pow(rnd(1.), 0.6)) * (1. - 0.1 * uL * uL);
             float phi = uL * ${k.spread.toFixed(3)} * 0.8 + (rnd(2.) - .5) * 0.1;
             float th = mix(${k.elevLow.toFixed(3)}, ${k.elevHigh.toFixed(3)}, ph) - 0.06 + (rnd(3.) - .5) * 0.2;
             vec2 hd = rot2(d, phi);
             v = spd * vec3(hd.x * cos(th), sin(th), hd.y * cos(th));
             p = o + vec3(d.x, 0., d.y) * 0.1 + vec3(l.x, 0., l.y) * uL * width * 0.5 + rndSphere(4.) * 0.05 + vec3(0., 0.05, 0.);
-            rad = beadRad(8.) * 1.35;
-            brk = 0.5 + rnd(10.);
+            rad = beadRad(8.) * 2.0;
+            brk = 0.4 + rnd(10.);
             age0 = rnd(9.) * gap;
             preAdvance(p, v, age0);
           } else if (type == ${EM.SIDE}) { // curtains peeling off both sides of the foot, low and slower
@@ -223,8 +229,8 @@ export class ParticleSim {
             float spd = speed * (0.3 + 0.32 * pow(rnd(3.), 0.7));
             v = spd * vec3(hd.x * cos(th), sin(th), hd.y * cos(th));
             p = o + vec3(l.x, 0., l.y) * sgn * width * (0.3 + 0.25 * rnd(4.)) + vec3(d.x, 0., d.y) * (rnd(5.) - .4) * 0.3 + vec3(0., 0.03, 0.);
-            if (rnd(6.) < 0.45) { kind = K_SHEET; rad = 0.011 * (0.8 + 0.4 * rnd(7.)); brk = 0.08 + 0.22 * rnd(8.); memb = E3.z * 0.5; }
-            else { rad = beadRad(11.); brk = 0.5 + rnd(12.); }
+            if (rnd(6.) < 0.75) { kind = K_SHEET; rad = 0.013 * (0.8 + 0.4 * rnd(7.)); brk = 0.16 + 0.3 * rnd(8.); memb = E3.z * 0.6; }
+            else { rad = beadRad(11.) * 1.6; brk = 0.5 + rnd(12.); }
             age0 = rnd(9.) * gap;
             preAdvance(p, v, age0);
           } else if (type == ${EM.ROOSTER}) { // the tail pulled up behind the foot as it lifts out
@@ -242,16 +248,16 @@ export class ParticleSim {
             vec2 hd = rot2(d, (u - .5) * 1.5);
             p = o + vec3(d.x, 0., d.y) * (w - .5) * width + vec3(l.x, 0., l.y) * (rnd(3.) - .5) * width * 0.6 + vec3(0., 0.02, 0.);
             float sp = sqrt(power);
-            if (r < 0.5) { // hopping beads: keep most of the horizontal speed, low hop
+            if (r < 0.3) { // hopping beads: keep most of the horizontal speed, low hop
               v = vec3(hd.x, 0., hd.y) * speed * (0.35 + 0.4 * rnd(4.)) + vec3(0., (0.5 + 1.4 * rnd(5.)) * sp, 0.);
               rad = beadRad(6.);
               brk = 0.5 + rnd(7.);
-            } else if (r < 0.75) { // a little lip of film, leaning forward
+            } else if (r < 0.85) { // a little lip of film, leaning forward
               float a = (u - .5) * 2.4;
               vec2 rd = rot2(d, a);
               v = vec3(rd.x, 0., rd.y) * (0.6 + 1.0 * rnd(4.)) * sp * speed * 0.3 + vec3(0., (1.2 + 1.8 * pow(rnd(5.), 0.6)) * sp, 0.);
               kind = K_SHEET; rad = 0.008 + 0.004 * rnd(6.); brk = 0.06 + 0.18 * rnd(7.); memb = 0.15;
-            } else if (r < 0.9) { // upward spatter
+            } else if (r < 0.97) { // upward spatter
               v = s * 0.8 * sp + vec3(0., (1.5 + 2.2 * rnd(4.)) * sp, 0.) + vec3(d.x, 0., d.y) * speed * 0.15;
               rad = beadRad(6.) * 0.8;
               brk = 0.5 + rnd(7.);
@@ -298,12 +304,12 @@ export class ParticleSim {
             float bs = length(bv);
             float sgn = rnd(1.) < 0.5 ? -1. : 1.;
             p = mix(o, b, u) + vec3(l.x, 0., l.y) * sgn * width * (0.2 + 0.3 * rnd(2.)) + vec3(0., 0.02, 0.);
-            float lift = (0.5 + 1.8 * pow(rnd(3.), 0.6)) * (0.5 + 0.9 * power) * clamp(0.6 + bs * 0.22, 0.6, 2.2);
-            v = vec3(bv.x, 0., bv.y) * (0.55 + 0.6 * rnd(4.)) + vec3(l.x, 0., l.y) * sgn * bs * (0.08 + 0.3 * rnd(5.)) + vec3(0., lift, 0.);
-            v += rndSphere(6.) * 0.25 * power;
+            float lift = max(0.3, bs * (0.1 + 0.32 * pow(rnd(3.), 0.7)) * (0.45 + 0.55 * power));
+            v = vec3(bv.x, 0., bv.y) * (0.45 + 0.5 * rnd(4.)) + vec3(l.x, 0., l.y) * sgn * bs * (0.06 + 0.2 * rnd(5.)) + vec3(0., lift, 0.);
+            v += rndSphere(6.) * 0.12 * power;
             float r = rnd(7.);
-            if (r < 0.4) { kind = K_SHEET; rad = 0.009 + 0.004 * rnd(8.); brk = 0.06 + 0.16 * rnd(10.); memb = 0.12; }
-            else if (r < 0.92) { rad = beadRad(8.) * 0.9; brk = 0.5 + rnd(10.); }
+            if (r < 0.7) { kind = K_SHEET; rad = 0.011 + 0.005 * rnd(8.); brk = 0.12 + 0.25 * rnd(10.) * (0.5 + power); memb = 0.1 + 0.1 * power; }
+            else if (r < 0.985) { rad = beadRad(8.) * 1.2; brk = 0.5 + rnd(10.); }
             else { kind = K_MIST; rad = 0.0025; brk = 0.8 + 1.0 * rnd(10.); }
             age0 = rnd(9.) * 0.016;          // one frame of path: fill it continuously
             preAdvance(p, v, age0);
@@ -348,7 +354,10 @@ export class ParticleSim {
             if (local < E0.y) {
               vec3 p, v; float kind, rad, brk, memb, age0;
               spawn(e, local, E0.y, p, v, kind, rad, brk, memb, age0);
-              oPos = vec4(p, age0); oVel = vec4(v, pPack(kind, rad)); oAux = vec4(brk, memb, E0.w, 0.); oLand = vec4(0.);
+              int type = int(E0.z + 0.5);
+              float vw = type == ${EM.FAN_DROPS} ? 0.5 : (type == ${EM.SPRAY} || type == ${EM.SWEEP} || type == ${EM.RAKE}) ? 0.35 : 1.0;
+              if (kind == K_MIST) vw = 0.02;
+              oPos = vec4(p, age0); oVel = vec4(v, pPack(kind, rad)); oAux = vec4(brk, memb, E0.w, uVolUnit * vw); oLand = vec4(0.);
               return;
             }
           }
@@ -373,7 +382,7 @@ export class ParticleSim {
                 else if (r > 0.9) { kind = K_MIST; rad = 0.0022; brk = 0.8 + rnd(11.); }
                 float a0 = rnd(12.) * uDt;
                 preAdvance(p, v, a0);
-                oPos = vec4(p, a0); oVel = vec4(v, pPack(kind, rad)); oAux = vec4(brk, memb, gSeed, 0.); oLand = vec4(0.);
+                oPos = vec4(p, a0); oVel = vec4(v, pPack(kind, rad)); oAux = vec4(brk, memb, gSeed, uVolUnit * 0.3); oLand = vec4(0.);
                 return;
               }
             }
@@ -389,12 +398,20 @@ export class ParticleSim {
           gI = idx; gSeed = A.z;
 
           // ---- break-up: the sheet tears into ligaments and beads
-          if (kind == K_SHEET && age > A.x) {
+          if (kind == K_SHEET && age > A.x && A.y > 1e-5) {
+            // first tear: the membrane patch contracts into a rope of water (still smooth-rendered, still coherent)
+            A.y = 0.;
+            A.x = age + ${k.ropeLife.toFixed(3)} * (0.5 + rnd(20.));
+            v += rndSphere(19.) * 0.06;
+          } else if (kind == K_SHEET && age > A.x) {
+            // the rope beads up: fewer, larger drops carry its water on (survivors take the volume of the rest)
+            if (rnd(18.) > ${k.dropKeep.toFixed(3)}) { oPos = vec4(p, -1.); oVel = V; oAux = A; oLand = vec4(0.); return; }
+            A.w /= ${k.dropKeep.toFixed(3)};
             kind = K_DROP;
             float r = rnd(21.);
-            v += rndSphere(22.) * (0.08 + 0.3 * r);
-            if (r < 0.1) { kind = K_MIST; rad = 0.0028; A.x = age + 1.2 + 1.6 * rnd(23.); }
-            else { float q = rnd(24.); rad *= mix(0.16, 0.5, q * q); A.x = age + 0.5 + rnd(25.); }
+            v += rndSphere(22.) * (0.05 + 0.18 * r);
+            if (r < 0.03) { kind = K_MIST; rad = 0.0028; A.x = age + 1.2 + 1.6 * rnd(23.); }
+            else { float q = rnd(24.); rad *= mix(0.32, 0.75, q); A.x = age + 0.35 + 0.6 * rnd(25.); }
           } else if (kind == K_DROP && rad > 0.011 && age > A.x) {
             rad *= 0.78; A.x = age + 0.6 + rnd(26.);
           }
@@ -440,7 +457,7 @@ export class ParticleSim {
           // ---- the pool: hand volume + momentum back to the water, maybe throw secondary spray
           float surf = max(waterSurfaceY(p.xz), floorHeight(p.xz));
           if (p.y < surf && v.y < 0.) {
-            float vol = rad * rad * rad;
+            float vol = A.w > 0. ? A.w : rad * rad * rad;
             float imp = -v.y;
             float spd = length(v);
             L = vec4(kind == K_MIST ? vol * 0.1 : vol, v.x, v.z, imp);

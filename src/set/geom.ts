@@ -198,6 +198,35 @@ export function band(path: THREE.Vector2[], width: number, z0: number, z1: numbe
 }
 
 /**
+ * Smooth lining of an opening: quads along an open 2D path (bay space) from z0 to z1, facing left of travel (into
+ * the opening for a CCW contour). Normals are averaged at each path vertex, so a reveal that runs up a straight jamb
+ * and round an arch head reflects as one continuous surface (no facet bands, no seam at the springing).
+ */
+export function lining(path: THREE.Vector2[], z0: number, z1: number): Geo {
+  const pts = path.filter((p, i) => i === 0 || p.distanceToSquared(path[i - 1]) > 1e-12);
+  const segN = pts.slice(0, -1).map((p, i) => {
+    const q = pts[i + 1];
+    const l = Math.hypot(q.x - p.x, q.y - p.y);
+    return new THREE.Vector2((q.y - p.y) / l, -(q.x - p.x) / l);
+  });
+  const vN = pts.map((_, i) => {
+    const a = segN[Math.max(0, i - 1)], b = segN[Math.min(segN.length - 1, i)];
+    return a.clone().add(b).normalize();
+  });
+  const pos: number[] = [], nor: number[] = [];
+  const put = (k: number, z: number) => { pos.push(pts[k].x, pts[k].y, z); nor.push(vN[k].x, vN[k].y, 0); };
+  for (let i = 0; i < pts.length - 1; i++) {
+    put(i, z0); put(i + 1, z0); put(i + 1, z1);
+    put(i, z0); put(i + 1, z1); put(i, z1);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  fixWinding(g);
+  return g;
+}
+
+/**
  * Slice every triangle by the planes u = k·step (global grid) so nothing spans more than `step` along u.
  * Because the grid is shared, neighbouring triangles are split at the same places (no T-junction cracks).
  */

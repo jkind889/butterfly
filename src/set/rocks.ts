@@ -273,13 +273,23 @@ interface Style {
   chipN: number;
   /** how strongly column heads follow the slope of the mass (0 = flat tops) */
   follow: number;
+  /** column width variety: 0 = uniform; 1 = cells range ~0.55×–1.8× the spacing in broad patches */
+  widthVar?: number;
+  /** max random lean of a single column (radians), rotated about its waterline */
+  colTilt?: number;
+  /** number of slumped groups: patches whose columns have keeled over outward and sagged */
+  slump?: number;
+  /** chance that a column has no bedding joints at all (one long prism) */
+  bedSkip?: number;
+  /** talus blocks per rock entry */
+  talus?: number;
 }
 
 const STYLES: Record<string, Style> = {
   cliff: { spacing: 0.78, gap: 0.05, jitter: [0.72, 1.06], bed: [1.0, 2.6], tilt: 0.55, tint: 0.95, lean: [0.05, -0.03], flat: 2.4, cleave: 10, chip: 0.16, chipN: 2, follow: 0.5 },
-  shelf: { spacing: 1.7, gap: 0.04, jitter: [0.62, 1.05], bed: [0.5, 1.0], tilt: 0.5, tint: 1.6, lean: [0.0, 0.0], flat: 2.2, cleave: 3, chip: 0.28, chipN: 7, follow: 0.9 },
-  'mass-left': { spacing: 0.66, gap: 0.035, jitter: [0.84, 1.03], bed: [0.9, 2.2], tilt: 0.45, tint: 0.85, lean: [-0.04, 0.02], flat: 1.5, cleave: 7, chip: 0.17, chipN: 2, follow: 1.0 },
-  'mass-back': { spacing: 0.85, gap: 0.05, jitter: [0.7, 1.05], bed: [0.8, 2.0], tilt: 0.4, tint: 0.9, lean: [0.03, 0.03], flat: 1.8, cleave: 4, chip: 0.17, chipN: 2, follow: 0.9 },
+  shelf: { spacing: 1.7, gap: 0.04, jitter: [0.62, 1.05], bed: [0.5, 1.0], tilt: 0.5, tint: 1.25, lean: [0.0, 0.0], flat: 2.2, cleave: 3, chip: 0.28, chipN: 7, follow: 0.9 },
+  'mass-left': { spacing: 0.72, gap: 0.05, jitter: [0.7, 1.05], bed: [0.8, 3.4], tilt: 0.5, tint: 0.85, lean: [-0.03, 0.02], flat: 1.7, cleave: 9, chip: 0.2, chipN: 2, follow: 0.8, widthVar: 1, colTilt: 0.08, slump: 3, bedSkip: 0.35, talus: 9 },
+  'mass-back': { spacing: 0.85, gap: 0.05, jitter: [0.66, 1.05], bed: [0.8, 2.6], tilt: 0.45, tint: 0.9, lean: [0.03, 0.03], flat: 1.8, cleave: 5, chip: 0.17, chipN: 2, follow: 0.9, widthVar: 0.6, colTilt: 0.08, slump: 2, bedSkip: 0.25, talus: 4 },
 };
 
 function groupOf(name: string) {
@@ -361,21 +371,34 @@ function basaltGroup(entries: Rock[], st: Style, seed: number, s: Soup) {
   const seeds: THREE.Vector2[] = [];
   const heights: number[] = [];
   const owner: Rock[] = [];
+  const sizeOf: number[] = [];
   const thin = (x: number, z: number) => 0.5 + 0.5 * Math.sin(x * 1.3 + Math.sin(z * 0.9) * 2.0) * Math.cos(z * 1.1 - x * 0.4);
-  for (let row = 0, z = z0; z <= z1; row++, z += sp * 0.866) {
-    for (let x = x0 + (row % 2) * sp * 0.5; x <= x1; x += sp) {
-      const px = x + (rand() - 0.5) * sp * 0.8, pz = z + (rand() - 0.5) * sp * 0.8;
-      if (rand() < 0.35 * thin(px, pz)) continue;
+  // local column width (× spacing): broad patches of thick columns among thin ones
+  const wv = st.widthVar ?? 0;
+  const ph = rand() * 10;
+  const sizeF = (x: number, z: number) => {
+    const n = 0.5 + 0.5 * Math.sin(x * 0.83 + ph + Math.sin(z * 0.61 + ph) * 1.7) * Math.cos(z * 0.77 - x * 0.35 + ph * 0.5);
+    return Math.exp(wv * (n - 0.45) * 1.2);
+  };
+  const gsp = wv > 0 ? sp * 0.62 : sp;
+  for (let row = 0, z = z0; z <= z1; row++, z += gsp * 0.866) {
+    for (let x = x0 + (row % 2) * gsp * 0.5; x <= x1; x += gsp) {
+      const px = x + (rand() - 0.5) * gsp * 0.8, pz = z + (rand() - 0.5) * gsp * 0.8;
+      if (wv > 0) {
+        const f = sizeF(px, pz);
+        if (rand() > (gsp / (sp * f)) ** 2) continue;
+      } else if (rand() < 0.35 * thin(px, pz)) continue;
       let h = 0, who: Rock | null = null;
       for (const k of entries) { const v = profile(k, st, px, pz); if (v > h) { h = v; who = k; } }
       if (!who || h < 0.25) continue;
       seeds.push(new THREE.Vector2(px, pz));
       heights.push(h);
       owner.push(who);
+      sizeOf.push(wv > 0 ? sizeF(px, pz) : 1);
     }
   }
   // ---- spatial hash for neighbours
-  const cellSz = sp * 1.6;
+  const cellSz = sp * (wv > 0 ? 2.2 : 1.6);
   const grid = new Map<string, number[]>();
   seeds.forEach((p, i) => { const k = `${Math.floor(p.x / cellSz)},${Math.floor(p.y / cellSz)}`; if (!grid.has(k)) grid.set(k, []); grid.get(k)!.push(i); });
   const neighbours = (x: number, z: number) => {
@@ -388,6 +411,42 @@ function basaltGroup(entries: Rock[], st: Style, seed: number, s: Soup) {
     const c = seeds[i];
     return Math.min(h * (st.jitter[0] + rand() * (st.jitter[1] - st.jitter[0])), heightCap(c.x, c.y) + 0.5);
   });
+  // ---- slumped groups (whole patches keeled over outward and sagged) + a small random lean on every column.
+  // Columns rotate about their waterline point, so the footprint obstacles() reports stays where it is.
+  const gc = new THREE.Vector2();
+  for (const k of entries) gc.add(new THREE.Vector2(k.x * k.r, k.z * k.r));
+  gc.multiplyScalar(1 / entries.reduce((a, k) => a + k.r, 0));
+  const slumpC: { c: THREE.Vector2; r: number; ang: number; dir: THREE.Vector2 }[] = [];
+  for (let i = 0; i < (st.slump ?? 0) && seeds.length; i++) {
+    const c = seeds[Math.floor(rand() * seeds.length)].clone();
+    const out = c.clone().sub(gc);
+    const a = Math.atan2(out.y, out.x) + (rand() - 0.5) * 1.2;
+    slumpC.push({ c, r: sp * (1.4 + rand() * 1.6), ang: 0.1 + rand() * 0.14, dir: new THREE.Vector2(Math.cos(a), Math.sin(a)) });
+  }
+  const tiltOf = seeds.map((c, i) => {
+    const a = rand() * Math.PI * 2, m = (st.colTilt ?? 0) * Math.sqrt(rand());
+    const t = new THREE.Vector2(Math.cos(a) * m, Math.sin(a) * m);
+    for (const sc of slumpC) {
+      const d = c.distanceTo(sc.c) / sc.r;
+      if (d < 1) {
+        const w = 1 - d * d;
+        t.addScaledVector(sc.dir, sc.ang * w);
+        tops[i] *= 1 - 0.2 * w * (0.5 + rand() * 0.5);
+      }
+    }
+    // columns capped under the canopy rim stay upright, so nothing leans into the soffit or the arcade
+    if (Number.isFinite(heightCap(c.x, c.y))) t.set(0, 0);
+    return t; // horizontal direction × angle (radians) the head leans toward
+  });
+  // ---- no lone spires: a column may stand at most a little above its tallest neighbour
+  if (st.slump) {
+    const t0 = tops.slice();
+    seeds.forEach((c, i) => {
+      let m = 0;
+      for (const j of neighbours(c.x, c.y)) if (j !== i && c.distanceTo(seeds[j]) < sp * 1.6 * Math.max(1, sizeOf[i])) m = Math.max(m, t0[j]);
+      if (m > 0) tops[i] = Math.min(tops[i], m + 0.9);
+    });
+  }
   // ---- near-vertical cleavage planes slicing the outer columns flush: big flat faces across several columns
   const planes: { n: THREE.Vector3; d: number; y0: number; y1: number }[] = [];
   for (let i = 0; i < st.cleave; i++) {
@@ -450,7 +509,7 @@ function basaltGroup(entries: Rock[], st: Style, seed: number, s: Soup) {
   };
   const tmp = new THREE.Vector3();
   seeds.forEach((c, i) => {
-    const poly = cell(seeds, i, neighbours(c.x, c.y), sp * 0.85, st.gap * (0.6 + rand() * 0.9), rand);
+    const poly = cell(seeds, i, neighbours(c.x, c.y), sp * 0.85 * sizeOf[i], st.gap * (0.6 + rand() * 0.9), rand);
     if (poly.length < 3) return;
     const k = owner[i];
     const top = tops[i];
@@ -458,6 +517,7 @@ function basaltGroup(entries: Rock[], st: Style, seed: number, s: Soup) {
     if (top < 0.2) return;
     const yMin = k.name.startsWith('boulder') ? Math.min(floorHeight(c.x, c.y), 0) - 0.15 : BASE;
     const h = Hull.prism(poly, yMin, top);
+    if (thickness(Hull.prism(poly, 0, 50)) < 0.22) return; // knife-thin cells at the group's rim read as loose plates
     // head: first plane follows the mass's own surface (slope of the height field, so heaps read as one sloping
     // body, not stacked crates), then one or two randomly tilted breaks
     {
@@ -495,6 +555,7 @@ function basaltGroup(entries: Rock[], st: Style, seed: number, s: Soup) {
     };
     const b = h.bounds();
     let y = b.min.y < -0.5 ? -0.3 - rand() * 0.4 : b.min.y;
+    if (rand() < (st.bedSkip ?? 0)) y = Infinity;
     for (;;) {
       y += st.bed[0] + rand() * (st.bed[1] - st.bed[0]);
       if (y > b.max.y - 0.3) break;
@@ -502,32 +563,49 @@ function basaltGroup(entries: Rock[], st: Style, seed: number, s: Soup) {
       splitBy(n, n.dot(new THREE.Vector3(c.x, y, c.y)), 0.035, new THREE.Vector3((rand() - 0.5) * 0.06, 0, (rand() - 0.5) * 0.06));
     }
     for (const sl of slumps) splitBy(sl.n, sl.d, 0.03, sl.move);
+    // bottom to top; once a piece is culled (slivers left by the cuts read as floating plates), everything stacked
+    // above it would float, so the column ends there
+    parts.sort((a, b) => a.h.bounds().min.y - b.h.bounds().min.y);
+    let culled = false;
     for (const { h: p, move } of parts) {
-      if (thickness(p) < 0.12) continue; // slivers left by the cuts read as floating plates
+      if (culled || thickness(p) < 0.15) { culled = true; continue; }
       chamfer(p, rand, st.chipN + Math.floor(rand() * 2), st.chip * (0.4 + rand()), 0.15);
-      if (thickness(p) < 0.1) continue;
+      if (thickness(p) < 0.1) { culled = true; continue; }
       // faces share vertex objects: move each vertex once
       const verts = new Set<THREE.Vector3>();
       for (const f of p.faces) for (const q of f) verts.add(q);
+      const tl = tiltOf[i], ta = tl.length();
+      const axis = new THREE.Vector3(tl.y, 0, -tl.x).normalize(); // rotating +y toward (tl.x, 0, tl.y)
+      const pivot = new THREE.Vector3(c.x, Math.max(0, floorHeight(c.x, c.y)), c.y);
       for (const q of verts) {
         q.x += move.x + st.lean[0] * Math.max(0, q.y);
         q.y += move.y;
         q.z += move.z + st.lean[1] * Math.max(0, q.y);
+        if (ta > 1e-4) q.sub(pivot).applyAxisAngle(axis, ta).add(pivot);
       }
       emit(i, p, st.tint * (0.88 + 0.24 * rand()));
     }
   });
   // ---- talus: loose fallen blocks around the foot
-  const nT = Math.round(entries.length * 3);
+  const nT = Math.round(entries.length * (st.talus ?? 3));
   for (let i = 0; i < nT; i++) {
     const k = entries[Math.floor(rand() * entries.length)];
-    const a = rand() * Math.PI * 2, d = k.r * (0.85 + rand() * 0.35);
+    const a = rand() * Math.PI * 2, d = k.r * (0.8 + rand() * 0.4);
     const x = k.x + Math.cos(a) * d, z = k.z + Math.sin(a) * d;
     const g = floorHeight(x, z);
-    const size = Math.min(sp, 0.9) * (0.35 + rand() * 0.5);
-    const h = Hull.prism(footprint(rand, x, z, size, size * (0.5 + rand() * 0.4), rand() * Math.PI, 5), g - 0.3, g + size * (0.4 + rand() * 0.6));
+    // mostly small, a few big fallen column sections
+    const big = rand() < 0.2;
+    const size = Math.min(sp, 0.9) * (big ? 0.9 + rand() * 0.6 : 0.3 + rand() * 0.5);
+    const long = big && rand() < 0.6 ? 1.6 + rand() * 1.2 : 1;
+    const h = Hull.prism(footprint(rand, x, z, size * long, size * (0.5 + rand() * 0.4), rand() * Math.PI, big ? 6 : 5), g - 0.35, g + size * (0.4 + rand() * 0.6));
     chamfer(h, rand, 6, size * 0.25, 0.4);
-    emit(-1, h, st.tint * 0.9);
+    // tumbled: tipped about its own centre
+    const cen = h.centroid();
+    const ax = new THREE.Vector3(rand() - 0.5, 0, rand() - 0.5).normalize(), ang = (rand() - 0.3) * 0.6;
+    const vs = new Set<THREE.Vector3>();
+    for (const f of h.faces) for (const q of f) vs.add(q);
+    for (const q of vs) q.sub(cen).applyAxisAngle(ax, ang).add(cen);
+    emit(-1, h, st.tint * (0.8 + rand() * 0.25));
   }
 }
 

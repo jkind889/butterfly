@@ -35,14 +35,15 @@ afterglow light, `?fixed` turns off adaptive resolution.
 
 - **Set** (`src/set`) — the rotunda's three stepped tiers with real window openings, the stepped ring canopy, the
   curved arcade with gold reveals, pier, column, stage and columnar basalt, all generated in code from
-  `src/core/layout.ts` (about 170k triangles in 6 draw calls).
+  `src/core/layout.ts` (about 160k triangles in 6 draw calls).
 - **Light** (`src/light`) — sky dome, one shadow-casting sun, two presets blended over 2.5 s, volumetric shafts
   raymarched through the sun's shadow map, bloom, tone mapping and grade. `enhanceMaterial` (`src/core/materialFx.ts`)
   adds light bounced off the simulated water, and a wet band at the waterline, to every solid surface.
 - **Water** (`src/water`) — shallow-water equations on a staggered GPU grid over the real floor depths (a 7 cm film
   on the stage, about 0.9 m in the pool), with solid boundaries, foam advection and a dispersive ripple layer; the
-  surface combines a planar reflection, refraction of the floor, caustics and sun glitter. Gravity and depth are
-  exaggerated on purpose so a kick crosses the stage, hits the walls and comes back.
+  surface combines a planar reflection, refraction of the floor, caustics and sun glitter. It runs at real gravity:
+  a wave crosses the stage film at about 1 m/s and the pool at about 2.7 m/s. Reflection on the film is capped so
+  the stone floor stays visible beneath it.
 - **Splash** (`src/splash`) — up to 65k GPU particles thrown as coherent sheets that tear into beads and mist,
   colliding with the water, floor and solids; rendered as a smoothed screen-space fluid surface. Everything that
   lands hands its volume and momentum back to the water simulation.
@@ -55,8 +56,8 @@ afterglow light, `?fixed` turns off adaptive resolution.
 
 This is a real-time approximation, not a volumetric fluid solver: the water is a height field plus particles, and
 the two are coupled by hand-tuned gains. Proportions are estimated from a single wide still of the video, not
-surveyed. The stage is flooded throughout (following the behind-the-scenes footage) where the finished video shows
-a dry pale floor. Measured cost is about 12.6 ms per frame at 1600×900 on an Apple M3 at high quality and about
-7.9 ms at low quality.
+surveyed. The stage is under a thin film of water throughout (following the behind-the-scenes footage) where the finished
+video shows a dry pale floor. Measured cost is about 9.7 ms per frame at 1600×900 on an Apple M3 at high quality and about
+7.3 ms at low quality.
 
 Fonts: Cormorant Garamond and Manrope, both under the SIL Open Font License (`public/fonts`).
