@@ -31,6 +31,24 @@ afterglow light, `?fixed` turns off adaptive resolution.
 | `K` | Random full-strength kick |
 | `Space` · `H` | Pause · hide the interface |
 
+## As a Mac wallpaper
+
+`wallpaper/` wraps the built site in a small native app that draws it behind the desktop icons, in place of the
+wallpaper. Needs the Xcode command line tools.
+
+```sh
+npm run wallpaper              # builds wallpaper/build/Imago.app
+npm run wallpaper -- --install # …and copies it to /Applications
+```
+
+Open Imago and the scene replaces the wallpaper on the main display; quit it and the normal wallpaper is back. Wherever
+bare desktop is under the pointer, moving trails through the water, a click stomps and a press-drag kicks. The wave icon
+in the menu bar has the light (or follow Light / Dark Mode), detail, frame rate, pause, open at login and quit.
+
+It stops drawing when the desktop is completely covered, the display sleeps or the screen is locked, and runs at 30 fps
+when idle or on battery (60 fps while you are playing with it on mains power). It is still a 3D scene drawn continuously,
+so it uses more power than a still image.
+
 ## How it works
 
 - **Set** (`src/set`) — the rotunda's three stepped tiers with real window openings, the stepped ring canopy, the

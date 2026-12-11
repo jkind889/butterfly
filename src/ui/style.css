@@ -58,3 +58,7 @@ body { font-family: var(--sans); color: var(--ink); -webkit-font-smoothing: anti
   .dock { grid-area: 3 / 1 / 4 / 3; justify-content: space-between; }
 }
 @media (prefers-reduced-motion: reduce) { #veil span { animation: none; } }
+
+/* desktop-wallpaper mode (wallpaper/): the set only */
+html[data-wallpaper] #chrome, html[data-wallpaper] #veil span { display: none; }
+html[data-wallpaper] #stage { cursor: default; }

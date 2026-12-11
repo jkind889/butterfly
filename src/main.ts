@@ -9,6 +9,10 @@ import { initUI } from './ui/ui';
 
 const params = new URLSearchParams(location.search);
 const off = new Set((params.get('off') ?? '').split(',').filter(Boolean));
+// `?wallpaper`: the page is being shown as a desktop wallpaper (see wallpaper/). No interface; the host app feeds the
+// pointer in through `__imago.pointer` and sets the frame-rate cap and run state.
+const wallpaper = params.has('wallpaper');
+if (wallpaper) document.documentElement.dataset.wallpaper = '';
 
 function createBus(): Bus {
   const map = new Map<string, Set<(e: any) => void>>();
@@ -203,11 +207,15 @@ async function boot() {
   let fast = 0;
   let upshifts = 0; // bounded, so a machine on the edge settles instead of oscillating
   const adaptive = !navigator.webdriver && !params.has('fixed');
+  /** frames per second to draw at most (0 = every display frame); `active` false stops drawing altogether */
+  let fpsCap = Math.max(0, Number(params.get('fps')) || 0);
+  let active = true;
   const loop = (now: number) => {
     requestAnimationFrame(loop);
+    if (!active || document.hidden) { last = now; return; }
+    if (fpsCap && now - last < 1000 / fpsCap - 3) return;
     const raw = Math.min(0.1, (now - last) / 1000);
     last = now;
-    if (document.hidden) return;
     ctx.rig.update(raw);
     if (!ctx.clock.paused) step(Math.min(raw, 1 / 30));
     render();
@@ -217,8 +225,10 @@ async function boot() {
       frames = 0;
       fpsT = now;
       if (adaptive) {
-        slow = fps < 48 ? slow + 1 : 0;
-        fast = fps > 58 ? fast + 1 : 0;
+        // under a frame-rate cap there is no way to see headroom, so only ever step down against the cap
+        const goal = fpsCap ? Math.min(60, fpsCap) : 60;
+        slow = fps < goal * 0.8 ? slow + 1 : 0;
+        fast = goal >= 60 && fps > 58 ? fast + 1 : 0;
         if (slow >= 2 && resScale > 0.55) { resScale = Math.max(0.55, resScale * 0.85); slow = 0; resize(); }
         else if (fast >= 8 && resScale < 1 && upshifts < 2) { resScale = Math.min(1, resScale / 0.9); fast = 0; upshifts++; resize(); }
       }
@@ -258,6 +268,19 @@ async function boot() {
       render();
     },
     render,
+    /** stop / resume drawing entirely (wallpaper host: desktop covered, display asleep) */
+    setActive(a: boolean) { active = !!a; },
+    /** cap the frame rate (0 = uncapped) */
+    setFps(n: number) { fpsCap = Math.max(0, Number(n) || 0); },
+    /** feed the pointer in from outside the page (the wallpaper window itself receives no mouse events) */
+    pointer(type: 'move' | 'down' | 'up' | 'leave', x: number, y: number, buttons = 0) {
+      const name = ({ move: 'pointermove', down: 'pointerdown', up: 'pointerup', leave: 'pointerleave' } as const)[type];
+      if (!name) return;
+      canvas.dispatchEvent(new PointerEvent(name, {
+        bubbles: type !== 'leave', cancelable: true, pointerId: 1, pointerType: 'mouse', isPrimary: true,
+        clientX: x, clientY: y, button: type === 'down' || type === 'up' ? 0 : -1, buttons,
+      }));
+    },
     /** rough cost of a full frame (update + render) in ms, measured over n frames with a forced GPU sync */
     bench(n = 60) {
       const gl = renderer.getContext() as WebGL2RenderingContext;

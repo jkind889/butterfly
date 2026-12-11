@@ -98,3 +98,18 @@ Open the PNGs and compare against `.reference/` side by side. `--off a,b` disabl
 
 Budget: the whole frame must stay under ~11 ms on an Apple M3 at 1600×900, `q=high` (`--bench`), and be usable on a
 phone at `q=low`.
+
+## Wallpaper app (`wallpaper/`)
+
+`wallpaper/build.sh` (`npm run wallpaper`, `-- --install` to copy to /Applications) builds `dist/` and wraps it in
+`Imago.app`: one Swift file (`wallpaper/Sources/main.swift`), compiled with `swiftc`, no Xcode project.
+
+- A borderless window at desktop level (below the Finder's icon window) hosts a WKWebView that loads
+  `imago://app/index.html?wallpaper&q=…&dpr=…&preset=…&fps=…` from `Resources/site` through a URL scheme handler.
+- The window ignores mouse events. The app polls the global pointer at 60 Hz and, when the topmost window under it is at
+  a desktop layer, forwards it with `__imago.pointer(type, x, y, buttons)` (synthetic pointer events on the canvas).
+- The page side is in `src/main.ts`: `?wallpaper` hides the interface; `__imago.setFps(n)` caps the frame rate;
+  `__imago.setActive(false)` stops drawing. Keep these three working when changing the main loop.
+- Debugging from a shell: `Imago.app/Contents/MacOS/Imago --force --snapshot out.png --after 8 --gesture --exit` prints
+  stats and a hit-test map; `--offline <prefix>` steps the page by hand and reads the canvas back (works with the
+  screen locked, when a web view draws nothing).
